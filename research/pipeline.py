@@ -152,6 +152,32 @@ class OnlineReconstructionPipeline:
         ]
         self.optimizer = SelectiveAdam(params)
     
+    def _reregister_optimizer_params(self):
+        """Re-register model parameters with the optimizer after compaction.
+        
+        After compact() creates new nn.Parameter objects, the optimizer's param_groups
+        reference stale parameter objects. This method updates the references while
+        preserving the accumulated momentum and variance state.
+        """
+        if self.optimizer is None:
+            return
+        
+        new_params = [
+            self.gaussian_model._xyz,
+            self.gaussian_model._scaling,
+            self.gaussian_model._rotation,
+            self.gaussian_model._opacity,
+            self.gaussian_model._features_dc,
+            self.gaussian_model._features_rest,
+            self.gaussian_model._normals,
+        ]
+        
+        for group, new_p in zip(self.optimizer.param_groups, new_params):
+            old_p = group['params'][0]
+            if old_p in self.optimizer.state:
+                self.optimizer.state[new_p] = self.optimizer.state.pop(old_p)
+            group['params'] = [new_p]
+    
     def initialize(
         self,
         rgb: torch.Tensor,
@@ -236,7 +262,7 @@ class OnlineReconstructionPipeline:
         if gt_pose is not None:
             self.current_pose = gt_pose.to(self.device)
         else:
-            self.current_pose = self.tracker.track_frame(rgb, depth, self.gaussian_model)
+            self.current_pose = self.tracker.track_frame(rgb, depth, self.gaussian_model).to(self.device)
         
         # === 2. Render Current Map (with per-Gaussian attribution) ===
         with torch.no_grad():
@@ -384,16 +410,25 @@ class OnlineReconstructionPipeline:
             ])
             tiers = self.importance_estimator.classify_tier(importance)
         
-        # Estimate per-Gaussian compute costs
-        cost_estimates = estimate_gaussian_costs(
-            screen_areas=getattr(self.importance_estimator, '_screen_areas', None),
-            n_gaussians=N_updated,
-            base_cost_us=self.config['scheduler'].get('cost_per_gaussian_us', 0.5),
-            sh_degree=self.gaussian_model.sh_degree,
-            device=self.device,
-        )
+        # Estimate per-Gaussian compute costs (A2: Controlled Cost Model)
+        use_cost_model = self.config.get('scheduler', {}).get('use_cost_model', True)
+        use_attribution = self.config.get('importance', {}).get('use_attribution', True)
+        if not use_cost_model:
+            cost_estimates = torch.full((N_updated,), 0.5, device=self.device)
+        else:
+            cost_estimates = estimate_gaussian_costs(
+                screen_areas=getattr(self.importance_estimator, '_screen_areas', None) if use_attribution else None,
+                n_gaussians=N_updated,
+                base_cost_us=self.config['scheduler'].get('cost_per_gaussian_us', 0.5),
+                sh_degree=self.gaussian_model.sh_degree,
+                device=self.device,
+            )
         
         policy = self.config['scheduler'].get('policy', 'budget_aware')
+        use_knapsack = self.config.get('scheduler', {}).get('use_knapsack', True)
+        if not use_knapsack and policy in ['budget_aware', 'ours']:
+            policy = 'top_k'  # Greedy top-k utility ranking
+            
         ratio = self.config['scheduler'].get('optimize_ratio', 0.5)
         
         error_scores = None
@@ -402,6 +437,9 @@ class OnlineReconstructionPipeline:
             error_scores = self.importance_estimator._running_depth_error + self.importance_estimator._running_color_error
             error_influence_scores = self.importance_estimator.compute_error_influence_score()
         
+        top_k = self.config['scheduler'].get('top_k', None)
+        binary_threshold = self.config['scheduler'].get('binary_threshold', 0.5)
+
         optimize_mask = self.scheduler.select_by_policy(
             policy=policy,
             importance_scores=importance,
@@ -411,7 +449,10 @@ class OnlineReconstructionPipeline:
             error_scores=error_scores,
             error_influence_scores=error_influence_scores,
             ratio=ratio,
+            top_k=top_k,
             frame_idx=self.frame_count,
+            binary_threshold=binary_threshold,
+            utility_scores=getattr(self, '_learned_utility_scores', None),
         )
         
         # === 7. True Selective Optimization with Frozen Background Cache (R21/R29) ===
@@ -485,10 +526,17 @@ class OnlineReconstructionPipeline:
             prune_patience=self.importance_estimator.prune_patience,
         )
         
-        # Compact every 100 frames
+        # Compact every 100 frames — preserve optimizer momentum and state store identity
         if self.frame_count % 100 == 0:
-            self.gaussian_model.compact()
-            self._setup_optimizer()
+            keep_mask = self.gaussian_model.compact()
+            self.importance_estimator.prune_buffers(keep_mask)
+            if self.optimizer is not None:
+                # Prune optimizer state to match compacted parameters
+                self.optimizer.prune_state(keep_mask)
+                # Re-register new parameter objects (compact() creates new nn.Parameter)
+                self._reregister_optimizer_params()
+            else:
+                self._setup_optimizer()
         
         # === Collect Metrics & Feedback ===
         frame_time = time.time() - frame_start
@@ -597,6 +645,10 @@ class OnlineReconstructionPipeline:
             temporal_change[:min_len] = (
                 self.importance_estimator._positions[:min_len] - self.importance_estimator._prev_positions[:min_len]
             ).norm(dim=-1)
+        if self.importance_estimator._running_error_fast is not None and self.importance_estimator._running_error_slow is not None:
+            res_drift = (self.importance_estimator._running_error_fast[:N] - self.importance_estimator._running_error_slow[:N]).abs()
+            temporal_change = temporal_change + res_drift
+
             
         if hasattr(self.gaussian_model, '_confidence') and self.gaussian_model._confidence is not None:
             confidence = self.gaussian_model._confidence[:N].squeeze(-1)
@@ -740,7 +792,7 @@ class OnlineReconstructionPipeline:
             depth_l1_after = (render_after['depth'][valid_d] - depth[valid_d]).abs().mean().item() if valid_d.any() else 0.0
             
         delta_psnr = psnr_after - psnr_before
-        delta_depth_gain = max(0.0, depth_l1_before - depth_l1_after)
+        delta_depth_gain = depth_l1_before - depth_l1_after  # Unclamped: positive is gain, negative is degradation
         delta_quality = 0.70 * delta_psnr + 0.30 * (10.0 * delta_depth_gain)
         
         # Restore state

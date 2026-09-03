@@ -34,6 +34,7 @@ class OptimizationPolicy(str, Enum):
     TOP_K = "top_k"                       # Policy 3: Continuous importance rank top-K / ratio r
     BUDGET_AWARE = "budget_aware"         # Policy 4: Importance/Cost knapsack optimization
     OURS = "ours"                         # Alias for BUDGET_AWARE
+    LEARNED_UTILITY = "learned_utility"   # Policy 5: Two-Head Learned Marginal Utility Knapsack
 
 
 def estimate_gaussian_costs(
@@ -131,9 +132,15 @@ class BudgetScheduler:
         self._depth_error_stats = RunningStats()
         self._color_error_stats = RunningStats()
         self._frame_count = 0
-        
-        # Performance tracking
         self._actual_times: List[float] = []
+        self._actual_opt_times: List[float] = []
+        self._violation_history: List[float] = []
+        
+        # 2-Phase Adaptive Budget Feedback Controller
+        self.budget_scale_factor: float = 1.0
+        self.feedback_lambda: float = 0.3
+        self.last_budget_state: Dict[str, Any] = {}
+        self.budget_history: List[Dict[str, Any]] = []
     
     def select_for_optimization(
         self,
@@ -163,8 +170,8 @@ class BudgetScheduler:
         N = importance_scores.shape[0]
         device = importance_scores.device
         
-        # Budget for optimization in microseconds
-        budget_us = self.gpu_budget_ms * 1000 * self.budget_allocation['optimize']
+        # Budget for optimization in microseconds (scaled dynamically by 2-phase controller)
+        budget_us = self.gpu_budget_ms * 1000 * self.budget_allocation['optimize'] * self.budget_scale_factor
         
         # Determine which Gaussians are eligible based on tier schedule
         eligible = torch.zeros(N, dtype=torch.bool, device=device)
@@ -224,6 +231,7 @@ class BudgetScheduler:
         top_k: Optional[int] = None,
         frame_idx: int = 0,
         binary_threshold: float = 0.5,
+        utility_scores: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Select Gaussians for optimization according to specified policy.
         
@@ -277,11 +285,19 @@ class BudgetScheduler:
         elif policy_str in ("binary", OptimizationPolicy.BINARY.value):
             if confidence is not None:
                 conf = confidence.squeeze(-1) if confidence.ndim > 1 else confidence
-                return conf < binary_threshold
+                mask = conf < binary_threshold
             elif tiers is not None:
-                return (tiers == 0) | (tiers == 1)
+                mask = (tiers == 0) | (tiers == 1)
             else:
-                return importance_scores >= binary_threshold
+                mask = importance_scores >= binary_threshold
+            if top_k is not None and mask.sum() > K:
+                active_idx = torch.where(mask)[0]
+                active_imp = importance_scores[active_idx]
+                _, sub_top = torch.topk(active_imp, min(K, active_idx.shape[0]))
+                new_mask = torch.zeros(N, dtype=torch.bool, device=device)
+                new_mask[active_idx[sub_top]] = True
+                return new_mask
+            return mask
                 
         elif policy_str in ("top_k", OptimizationPolicy.TOP_K.value):
             mask = torch.zeros(N, dtype=torch.bool, device=device)
@@ -298,6 +314,23 @@ class BudgetScheduler:
                 importance_scores, tiers, cost_estimates=cost_estimates, frame_idx=frame_idx
             )
             
+        elif policy_str in ("learned_utility", OptimizationPolicy.LEARNED_UTILITY.value):
+            score_tensor = utility_scores if utility_scores is not None else importance_scores
+            if cost_estimates is not None:
+                eff = score_tensor / (cost_estimates + 1e-6)
+                _, order = torch.sort(eff, descending=True)
+                budget_us = self.gpu_budget_ms * 1000.0 * self.budget_allocation['optimize']
+                cum_cost = torch.cumsum(cost_estimates[order], dim=0)
+                selected = order[cum_cost <= budget_us]
+                mask = torch.zeros(N, dtype=torch.bool, device=device)
+                mask[selected] = True
+                return mask
+            else:
+                mask = torch.zeros(N, dtype=torch.bool, device=device)
+                _, top_indices = torch.topk(score_tensor[:N], min(K, score_tensor.shape[0]))
+                mask[top_indices] = True
+                return mask
+                
         else:
             raise ValueError(f"Unknown optimization policy: {policy}")
     
