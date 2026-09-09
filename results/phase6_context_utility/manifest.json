@@ -1,0 +1,39 @@
+{
+  "phase": 6,
+  "title": "Context-Aware Conditional Utility & Interaction Hardening",
+  "status": "frozen",
+  "schema_version": "phase6-v2",
+  "protocol": "v1",
+  "git_commit": "8a374c967f43cff2d4a98c7b91910cddaa217aba",
+  "artifact_generation_commit": "004c416f3d8dd4c83afb2fdbf3162b01b47fb5e7",
+  "manifest_update_commit": "8a374c967f43cff2d4a98c7b91910cddaa217aba",
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "resolution": [
+    320,
+    240
+  ],
+  "primary_architecture": "residual_context",
+  "primary_variant": "self_neighbor_selected",
+  "p4_checkpoint_pattern": "results/learned_utility/checkpoints/two_head_mlp_seed_{seed}.pt",
+  "p4_frozen": true,
+  "group_definition": "g = (scene_id, frame_id, tuple(sorted(selected_gaussian_ids)))",
+  "dataset_pattern": "results/phase6_context_utility/datasets/conditional_oracle_*.json",
+  "split_definition": "train: tum_fr1_desk [0:40], val: tum_fr1_desk [41:60], test: tum_fr2_xyz",
+  "normalizer": "train_only",
+  "train_scene": "tum_fr1_desk",
+  "test_scene": "tum_fr2_xyz",
+  "test_suite_status": "417/417 PASS (100%)",
+  "candidate_coverage_audit": "AUDITED (27 exact groups g=(scene,frame,S_t) under context-centric generation, 100% exact candidate pool coverage |M_t|=|P_t|=20, missing=0, zero synthetic baseline fill. Confirms Case 1 rank stability at rho=0.8916, Kendall tau=0.8043, Overlap@5=80.0%)",
+  "gate_6a_status": "PASS",
+  "gate_6b_status": "RECOVERED",
+  "gate_6c_status": "CASE_B_ESTABLISHED",
+  "gate_6d_status": "PASS",
+  "gate_6e_status": "PASS",
+  "scientific_conclusion": "Case 1 / Case B: Contextual interaction exists in Gaussian utility (U*(i|S) != U*(i|empty), Gate 6A/6D pass), but within-frame candidate priority rank is substantially stable (rho=0.8916, Overlap@5=80.0% across 27 100%-coverage groups without synthetic fill). Consequently, Oracle Conditional achieves identical quality to Oracle Static (+0.00 context advantage), explaining why context-aware adaptive selection yields no statistically significant quality gain over static selection (Wilcoxon p >= 0.7035, CI spans 0 across 5 seeds)."
+}

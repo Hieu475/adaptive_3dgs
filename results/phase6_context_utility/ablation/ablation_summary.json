@@ -1,0 +1,148 @@
+{
+  "architecture": "residual",
+  "ablation_ladder": [
+    {
+      "variant": "self_only",
+      "features_dim": 11,
+      "spearman_rho": 0.0880597804044214,
+      "pearson_r": 0.035373197900737896,
+      "ndcg_5": 0.7004739553834674,
+      "mae_utility": 0.010827343533388448,
+      "val_loss": 0.04204307017607789,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_only.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_only.json",
+      "train_time_s": 5.837320220001857
+    },
+    {
+      "variant": "self_neighbor",
+      "features_dim": 19,
+      "spearman_rho": 0.10360654296849864,
+      "pearson_r": 0.10897564856247074,
+      "ndcg_5": 0.7164373973214442,
+      "mae_utility": 0.008313980163375726,
+      "val_loss": 0.04329845509055304,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_neighbor.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_neighbor.json",
+      "train_time_s": 5.365389771999617
+    },
+    {
+      "variant": "self_overlap",
+      "features_dim": 16,
+      "spearman_rho": 0.1676791273572929,
+      "pearson_r": 0.07151964401935894,
+      "ndcg_5": 0.7198631518344794,
+      "mae_utility": 0.009222552491664657,
+      "val_loss": 0.047197145324753366,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_overlap.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_overlap.json",
+      "train_time_s": 5.385632374000124
+    },
+    {
+      "variant": "self_selected",
+      "features_dim": 19,
+      "spearman_rho": 0.17545537700949632,
+      "pearson_r": 0.16178785245446245,
+      "ndcg_5": 0.6651809137458576,
+      "mae_utility": 0.009260326044696654,
+      "val_loss": 0.043698551790657805,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_selected.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_selected.json",
+      "train_time_s": 4.618499719999818
+    },
+    {
+      "variant": "self_neighbor_overlap",
+      "features_dim": 24,
+      "spearman_rho": 0.08973185784266313,
+      "pearson_r": 0.07078039561291173,
+      "ndcg_5": 0.7665929563419989,
+      "mae_utility": 0.008046911464290853,
+      "val_loss": 0.045494817008875546,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_neighbor_overlap.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_neighbor_overlap.json",
+      "train_time_s": 5.067855322999094
+    },
+    {
+      "variant": "self_neighbor_selected",
+      "features_dim": 27,
+      "spearman_rho": 0.23528909780755938,
+      "pearson_r": 0.25198114632941493,
+      "ndcg_5": 0.7681287142699421,
+      "mae_utility": 0.007369746500139917,
+      "val_loss": 0.04257305690625799,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_neighbor_selected.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_neighbor_selected.json",
+      "train_time_s": 5.106000466999831
+    },
+    {
+      "variant": "self_overlap_selected",
+      "features_dim": 24,
+      "spearman_rho": 0.2227322709433342,
+      "pearson_r": 0.1501091084181959,
+      "ndcg_5": 0.753284621930846,
+      "mae_utility": 0.009979568323570985,
+      "val_loss": 0.044604041782440616,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_self_overlap_selected.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_self_overlap_selected.json",
+      "train_time_s": 5.012540234998596
+    },
+    {
+      "variant": "all_features",
+      "features_dim": 32,
+      "spearman_rho": 0.07800367484006983,
+      "pearson_r": 0.1265932547278976,
+      "ndcg_5": 0.7665929563419989,
+      "mae_utility": 0.009643727449403776,
+      "val_loss": 0.04395549126056721,
+      "ckpt_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/model_all_features.pt",
+      "norm_path": "/home/nguyen_quoc_hieu/Documents/adaptive_3dgs/results/phase6_context_utility/ablation/norm_all_features.json",
+      "train_time_s": 5.2097215419998975
+    }
+  ],
+  "interaction_analysis": {
+    "low_overlap": {
+      "n_samples": 320,
+      "mean_interaction_residual": -3.749636566702741e-05,
+      "sub_additive_fraction": 0.790625,
+      "mean_additivity_ratio": 0.9925097544659458,
+      "median_additivity_ratio": 0.999792290320917
+    },
+    "medium_overlap": {
+      "n_samples": 320,
+      "mean_interaction_residual": -6.089717427317702e-05,
+      "sub_additive_fraction": 0.909375,
+      "mean_additivity_ratio": 0.9984110837547165,
+      "median_additivity_ratio": 0.9998099113317727
+    },
+    "high_overlap": {
+      "n_samples": 0,
+      "mean_interaction_residual": 0.0,
+      "sub_additive_fraction": 0.0,
+      "mean_additivity_ratio": 1.0,
+      "median_additivity_ratio": 1.0
+    }
+  },
+  "shuffle_test": {
+    "baseline_rho": 0.07800367484006983,
+    "groups": {
+      "neighbor": {
+        "shuffled_rho": 0.14972576558958176,
+        "delta_rho": -0.07172209074951193,
+        "actively_used": true,
+        "positive_contribution": false
+      },
+      "overlap": {
+        "shuffled_rho": 0.0935881594737544,
+        "delta_rho": -0.015584484633684573,
+        "actively_used": true,
+        "positive_contribution": false
+      },
+      "selected": {
+        "shuffled_rho": 0.12809417053046343,
+        "delta_rho": -0.0500904956903936,
+        "actively_used": true,
+        "positive_contribution": false
+      }
+    }
+  },
+  "thesis_confirmed": false
+}
