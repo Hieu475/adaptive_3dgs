@@ -1,0 +1,70 @@
+{
+  "phase": "Phase 10: End-to-End Adaptive 3DGS Integration",
+  "generated_at": "2026-09-15T23:31:38.402846",
+  "protocol_version": "1.0.0",
+  "gates": {
+    "Gate_10A_integration": "PASS",
+    "Gate_10B_closed_loop_correctness": "PASS",
+    "Gate_10C_budget_accounting": "PASS",
+    "Gate_10D_scientific_validity": "PASS",
+    "Gate_10E_performance_characterization": "PASS"
+  },
+  "artifacts": {
+    "protocol.json": {
+      "sha256": "c08b224b1758c981cd6ed113b7fcedb41a8e260e72eac40ce06473d41dcdc43c",
+      "size_bytes": 4178
+    },
+    "trajectory_metrics.csv": {
+      "sha256": "f0c2fefab69fa6964c42ef70355e90f6d64b411164cc4339b3e7e21d9744ea7e",
+      "size_bytes": 5476
+    },
+    "frame_metrics.csv": {
+      "sha256": "2f62d143f2d444cf0d9786a663f38508a882bb2aaa6d5b2f74b50194b14a0fa7",
+      "size_bytes": 144821
+    },
+    "selection_metrics.csv": {
+      "sha256": "0fe357cb6df606fd3773d261d42f00a42d9b700022d0aea08e79fe8fe6dc7071",
+      "size_bytes": 30060
+    },
+    "runtime_metrics.csv": {
+      "sha256": "c60fd349c4f2dcd3c601d94d717e88090dbd66538cc8af748b8acae25418e18e",
+      "size_bytes": 35206
+    },
+    "memory_metrics.csv": {
+      "sha256": "2a245dc142398f0d5ff1e5beed34328d173917e37fb5304e0f94582ee06c5d7a",
+      "size_bytes": 19816
+    },
+    "latency_breakdown.csv": {
+      "sha256": "a660d48bfe6c11c057c946e0dccb9a8c304dbeb2426adf66824cd61ad283cbae",
+      "size_bytes": 76606
+    },
+    "audit_metrics.csv": {
+      "sha256": "c4ffe38eb9e2216d9e889d5d713d96a45b676272bddf2cc76dc7abf994ce1c61",
+      "size_bytes": 6248
+    },
+    "summary.md": {
+      "sha256": "78717dd0d9fd3820cae1d260200f706527ee93aa485654cae1d0c098f77b61ab",
+      "size_bytes": 8161
+    },
+    "figures/quality_vs_frame.png": {
+      "sha256": "afd93418e228d507d6113b34b34ab9e9fb223f3f78433a7e8935ee6372eaa07d",
+      "size_bytes": 297597
+    },
+    "figures/latency_vs_frame.png": {
+      "sha256": "1fff0dd244a06ec9142611cbd750cf690bb7189e4e1d8042ffa767d787a2d85d",
+      "size_bytes": 207775
+    },
+    "figures/budget_vs_actual.png": {
+      "sha256": "eeff2a56aacdbb806ebd510e866221380c1733d8f7b0395b530322a3a75ab4f8",
+      "size_bytes": 316188
+    },
+    "figures/gaussian_selection.png": {
+      "sha256": "3f3b4e116b208464067c7b7e76dc7f936046d6080019f779ee4ea386883e44d3",
+      "size_bytes": 274359
+    },
+    "figures/trajectory_comparison.png": {
+      "sha256": "1ce864435ec375a89e585144e6094fa7af6de4fddab5e87232f8e0d28a744cf3",
+      "size_bytes": 271784
+    }
+  }
+}
