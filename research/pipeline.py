@@ -7,7 +7,9 @@ import torch
 import torch.optim as optim
 import time
 from typing import Dict, Optional, Any
+import numpy as np
 import yaml
+
 
 from .gaussian_repr import GaussianModel, GaussianState
 from .projection import world_to_camera, project_to_screen, compute_2d_covariance
@@ -19,7 +21,8 @@ from .attribution import render_with_attribution, compute_gaussian_statistics
 from .scheduler import BudgetScheduler, OptimizationPolicy, estimate_gaussian_costs
 from .densification import (
     compute_error_masks, sample_candidates,
-    create_gaussians_from_candidates, prune_low_value
+    create_gaussians_from_candidates, prune_low_value,
+    compute_depth_adaptive_scale,
 )
 from .tracker import ICPTracker
 from .background_cache import FrozenBackgroundCache
@@ -207,8 +210,17 @@ class OnlineReconstructionPipeline:
         rgb = rgb.to(self.device)
         depth = depth.to(self.device)
         
-        # Subsample pixels to create initial Gaussians
-        stride = 4  # Every 4th pixel
+        # Subsample pixels to create initial Gaussians.
+        # NOTE: at 320x240 (post 2x downsample), stride=4 previously produced only
+        # ~4,800 initial Gaussians for an entire room — 20-200x sparser than
+        # published online 3DGS-SLAM systems (SplaTAM ~635k-969k, RTG-SLAM
+        # ~84k-273k on comparable TUM scenes), which was the dominant cause of
+        # both low absolute PSNR and near-zero headroom between No-Op and Full
+        # Optimization bounds. Default lowered to stride=2 (~4x more initial
+        # points); combined with adaptive per-frame densification (see
+        # process_frame below) this is expected to reach tens of thousands of
+        # Gaussians within the trajectory.
+        stride = self.config.get('gaussian', {}).get('init_stride', 2)
         v_coords = torch.arange(0, H, stride, device=self.device)
         u_coords = torch.arange(0, W, stride, device=self.device)
         vv, uu = torch.meshgrid(v_coords, u_coords, indexing='ij')
@@ -218,6 +230,7 @@ class OnlineReconstructionPipeline:
         d_vals = depth[uv[:, 1].long(), uv[:, 0].long()]
         valid = d_vals > 0
         uv = uv[valid]
+        d_vals = d_vals[valid]  # keep in sync with filtered uv (needed for depth-adaptive scale)
         
         # Unproject to 3D
         from .densification import unproject_pixels
@@ -226,10 +239,21 @@ class OnlineReconstructionPipeline:
         # Get colors
         colors = rgb[uv[:, 1].long(), uv[:, 0].long()]
         
+        # Geometry-aware initial scale: r = depth / focal_length (SplaTAM-style),
+        # instead of one global constant applied regardless of depth. Falls back
+        # to the legacy constant if explicitly disabled via config.
+        if self.config['gaussian'].get('scale_mode', 'depth_adaptive') == 'depth_adaptive':
+            init_scale = compute_depth_adaptive_scale(
+                d_vals, intrinsics,
+                pixel_multiplier=self.config['gaussian'].get('scale_pixel_multiplier', 1.0),
+            )
+        else:
+            init_scale = self.config['gaussian'].get('initial_scale', 0.01)
+        
         # Initialize Gaussians
         self.gaussian_model.initialize_from_points(
             points, colors=colors,
-            initial_scale=self.config['gaussian'].get('initial_scale', 0.01),
+            initial_scale=init_scale,
             initial_opacity=self.config['gaussian']['initial_opacity'],
         )
         
@@ -374,7 +398,9 @@ class OnlineReconstructionPipeline:
         
         max_new = min(
             dense_cfg['max_new_per_frame'],
-            self.scheduler.compute_max_new_gaussians(),
+            self.scheduler.compute_max_new_gaussians(
+                n_error_pixels=int(error_masks['combined_mask'].sum().item())
+            ),
             self.config['gaussian']['max_gaussians'] - self.gaussian_model.num_gaussians,
         )
         
@@ -394,14 +420,20 @@ class OnlineReconstructionPipeline:
                 new_gaussians = create_gaussians_from_candidates(
                     candidates, rgb, depth,
                     self.intrinsics, self.current_pose,
+                    scale_mode=self.config['gaussian'].get('scale_mode', 'depth_adaptive'),
+                    scale_pixel_multiplier=self.config['gaussian'].get('scale_pixel_multiplier', 1.0),
+                    initial_scale=self.config['gaussian'].get('initial_scale', 0.01),
+                    initial_opacity=self.config['gaussian'].get('initial_opacity', 0.5),
                 )
                 if new_gaussians['xyz'].shape[0] > 0:
                     self.gaussian_model.add_gaussians(new_gaussians)
                     self.importance_estimator.expand_buffers(
                         new_gaussians['xyz'].shape[0], self.device
                     )
-                    # Extend optimizer state continuously without destroying historical momentum
+                    # Re-register newly created Parameter objects and extend optimizer state
+                    # without destroying historical momentum/variance buffers
                     if self.optimizer is not None:
+                        self._reregister_optimizer_params()
                         self.optimizer.extend_state(new_gaussians['xyz'].shape[0], device=self.device)
                     else:
                         self._setup_optimizer()
@@ -522,11 +554,13 @@ class OnlineReconstructionPipeline:
             )
             
             # 4. Backward: only computes gradients for the active subset M <= N
-            losses['total'].backward()
-            
-            # 5. Selective Optimizer update (O(M) arithmetic & memory bandwidth)
-            self.optimizer.step(active_idx=active_subset['indices'])
-            n_optimized = optimize_mask.sum().item()
+            if losses['total'].requires_grad:
+                losses['total'].backward()
+                # 5. Selective Optimizer update (O(M) arithmetic & memory bandwidth)
+                self.optimizer.step(active_idx=active_subset['indices'])
+                n_optimized = optimize_mask.sum().item()
+            else:
+                n_optimized = 0
             opt_loss_val = losses['total'].item()
             opt_time = time.time() - opt_start
         
@@ -827,8 +861,9 @@ class OnlineReconstructionPipeline:
                 
             comp_out = trial_cache.composite_with_active(active_subset, pose, self.intrinsics, W, H)
             losses = total_loss(comp_out['color'], rgb, comp_out['depth'], depth, {'color': 1.0, 'depth': 0.5})
-            losses['total'].backward()
-            trial_opt.step(active_idx=active_subset['indices'])
+            if losses['total'].requires_grad:
+                losses['total'].backward()
+                trial_opt.step(active_idx=active_subset['indices'])
             
         if device == 'cuda':
             torch.cuda.synchronize()
@@ -863,6 +898,82 @@ class OnlineReconstructionPipeline:
             'measured_trial_cost_ms': float(measured_trial_cost_ms),
             'oracle_utility': float(delta_quality / (measured_trial_cost_ms + 1e-6)),
         }
+
+    def get_global_context(self, budget_ms: float = 15.0) -> np.ndarray:
+        """Extracts canonical 12D global frame context vector c_t (Phase 12D).
+
+        Schema:
+            0: glob_gaussian_count        (total active Gaussians N_G)
+            1: glob_visible_count         (visible Gaussians N_vis)
+            2: glob_visible_fraction      (N_vis / N_G)
+            3: glob_mean_rgb_err          (frame mean color error)
+            4: glob_std_rgb_err           (frame std color error)
+            5: glob_mean_depth_err        (frame mean depth error)
+            6: glob_std_depth_err         (frame std depth error)
+            7: glob_mean_grad_norm        (frame mean gradient norm)
+            8: glob_std_grad_norm         (frame std gradient norm)
+            9: glob_mean_influence        (frame mean influence mass)
+            10: glob_selected_fraction    (mean historical update frequency)
+            11: glob_normalized_frame_idx (normalized frame index t / 60.0)
+
+        Returns:
+            c_t: [12] float32 numpy array. Guaranteed finite.
+        """
+        N = self.gaussian_model.num_gaussians
+        if N == 0:
+            return np.zeros(12, dtype=np.float32)
+
+        est = self.importance_estimator
+        store = getattr(self.gaussian_model, "state_store", None)
+
+        color_err = est._running_color_error[:N] if est._running_color_error is not None else None
+        depth_err = est._running_depth_error[:N] if est._running_depth_error is not None else None
+        vis_count = est._visibility_count[:N] if est._visibility_count is not None else None
+        inf_mass = getattr(est, "_influence_weights", None)
+        inf_t = inf_mass[:N] if inf_mass is not None and inf_mass.shape[0] >= N else None
+
+        n_vis = float(torch.sum(vis_count > 0).item()) if vis_count is not None else float(N)
+        vis_frac = n_vis / max(float(N), 1.0)
+
+        mean_rgb = float(torch.mean(color_err).item()) if color_err is not None and len(color_err) > 0 else 0.0
+        std_rgb = float(torch.std(color_err).item()) if color_err is not None and len(color_err) > 0 else 0.0
+
+        mean_depth = float(torch.mean(depth_err).item()) if depth_err is not None and len(depth_err) > 0 else 0.0
+        std_depth = float(torch.std(depth_err).item()) if depth_err is not None and len(depth_err) > 0 else 0.0
+
+        if inf_t is not None and color_err is not None and depth_err is not None:
+            grad_norm = inf_t * (color_err + depth_err)
+            mean_grad = float(torch.mean(grad_norm).item())
+            std_grad = float(torch.std(grad_norm).item())
+        else:
+            mean_grad = 0.0
+            std_grad = 0.0
+
+        mean_inf = float(torch.mean(inf_t).item()) if inf_t is not None and len(inf_t) > 0 else 1.0
+
+        if store is not None and store.num_gaussians >= N:
+            mean_update_freq = float(torch.mean(store.get_update_frequency(self.frame_count)[:N]).item())
+        else:
+            mean_update_freq = 0.0
+
+        norm_frame = float(self.frame_count) / 60.0
+
+        ctx = np.array([
+            float(N),
+            float(n_vis),
+            float(vis_frac),
+            float(mean_rgb),
+            float(std_rgb),
+            float(mean_depth),
+            float(std_depth),
+            float(mean_grad),
+            float(std_grad),
+            float(mean_inf),
+            float(mean_update_freq),
+            float(norm_frame),
+        ], dtype=np.float32)
+
+        return np.nan_to_num(ctx, nan=0.0, posinf=1.0, neginf=0.0)
 
 
 
