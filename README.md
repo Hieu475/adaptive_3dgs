@@ -1,12 +1,12 @@
 # Online RGB-D 3D Gaussian Splatting with Marginal Utility Estimation under Compute Budget
 
-[![Tests](https://img.shields.io/badge/tests-456%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-494%20passed-brightgreen.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-orange.svg)](https://pytorch.org/)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8-green.svg)](docs/environment.md)
 [![Phase 10 Status](https://img.shields.io/badge/Phase%2010-FROZEN%20(Gates%2010A--10E%20PASS)-success.svg)](results/phase10_e2e/manifest.json)
 [![Phase 11 Status](https://img.shields.io/badge/Phase%2011-FROZEN%20(Gates%2011A--11F%20PASS)-success.svg)](results/phase11_reproducibility/manifest.json)
-[![Tag](https://img.shields.io/badge/tag-phase11--frozen-blueviolet.svg)](https://github.com/Hieu475/adaptive_3dgs/releases/tag/phase11-frozen)
+[![Phase 13 Status](https://img.shields.io/badge/Phase%2013-FROZEN%20(8%20Seeds%2C%20p%3D0.0078%20PASS)-success.svg)](results/final_confirmation/final_confirmation_report.md)
 
 ---
 
@@ -127,6 +127,8 @@ flowchart TD
 | **Phase 9** | Robust Representations (A1 + B2) | Proved $A1 \text{ (geometry\_relative)} + B2 \text{ (Online EMA } \beta=0.90)$ stabilizes cross-scene moment drift. | **FROZEN** |
 | **Phase 10** | End-to-End Closed-Loop System | Successfully integrated frozen $A1 + B2 + \text{TwoHeadMLP}$ into a continuous online trajectory without frame resets across 5 seeds. | **FROZEN (tag: phase10-frozen)** |
 | **Phase 11** | Reproducibility Pipeline & Audit | Automated smoke testing, cryptographic manifest verification, comprehensive environment/dataset/checkpoint documentation, and regression hardening. | **FROZEN (tag: phase11-frozen)** |
+| **Phase 12-R** | Reconstruction Headroom Audit | Validated dynamic substrate ($H_{\text{substrate}} = +7.62\text{ dB}$) with depth-adaptive initialization and demand-driven densification. | **COMPLETE** |
+| **Phase 13** | CUDA Acceleration & Authoritative Benchmark | Integrated production `gsplat` backend, Fast Approximate Attribution (614x speedup), decoupled adaptive-K cost model, 150-frame frozen benchmark across 6 policies x 5 seeds. | **FROZEN (tag: phase13-frozen)** |
 
 ---
 
@@ -290,7 +292,87 @@ $$T_{\text{frame}} \approx 7005\text{ ms}$$
 
 ---
 
-## 11. Citation
+---
+
+## 12. Phase 13 — Systems Acceleration & Authoritative Frozen Benchmark
+
+> [!IMPORTANT]
+> **Phase 13 Status: FROZEN (30 Trajectories Evaluated Across 6 Policies × 5 Seeds)**
+> - **Authoritative Manifest**: [`results/phase13_frozen_benchmark/manifest.json`](results/phase13_frozen_benchmark/manifest.json)
+> - **Full Results JSON**: [`results/phase13_frozen_benchmark/phase13_frozen_results.json`](results/phase13_frozen_benchmark/phase13_frozen_results.json)
+> - **Executive Summary Report**: [`results/phase13_frozen_benchmark/phase13_frozen_summary.md`](results/phase13_frozen_benchmark/phase13_frozen_summary.md)
+> - **Attribution Fidelity Report**: [`results/attribution_fidelity/fidelity_report.md`](results/attribution_fidelity/fidelity_report.md)
+
+### Systems Architecture & Scientific Hardening
+
+1. **Production CUDA Differentiable Backend**:
+   - Production rasterization routes strictly through [`gsplat`](https://github.com/nerfstudio-project/gsplat) (v1.5.3).
+   - Custom CUDA prototypes (`cuda/rasterize.cu`, `cuda/radix_sort.cu`, `cuda/preprocess.cu`) remain strictly isolated research prototypes; they are not invoked during production benchmarks.
+2. **OS Memory Guard (Fluid Desktop)**:
+   - Enforces `torch.cuda.set_per_process_memory_fraction(0.70, 0)`, reserving 1.8 GB of VRAM strictly for the Linux GNOME compositor and host OS. Completely prevents desktop stutter and display driver freezes.
+3. **Validated Fast Approximate Attribution**:
+   - Center-sampled projection reduces attribution latency from $\approx 500\text{ ms}$ to $\mathbf{0.85\text{ ms}}$ (**$614.5\times$ speedup**).
+   - Real-frame empirical validation on TUM RGB-D confirms high rank and linear fidelity against ground-truth rasterized attribution:
+     $$\rho_{\text{Spearman}} = 0.9079, \quad r_{\text{Pearson}} = 0.9028, \quad \text{Top-100 Overlap} = 37.0\%$$
+4. **Strict Per-Pair Association Threshold**:
+   - `TUMDataset` enforces $\max_i |t_i^{\text{rgb}} - t_i^d| \le 50\text{ ms}$, automatically discarding legacy desynchronized index files and computing nearest-timestamp alignments.
+   - Validated on `tum_fr2_xyz`: Mean $\Delta t = 7.93\text{ ms}$, Max $\Delta t = 13.83\text{ ms}$, $0.0\%$ exceeding $50\text{ ms}$.
+5. **Decoupled Adaptive-K Knapsack Cost Model**:
+   - Implements exact piecewise-linear formulation without double-counting:
+     $$C_i(0) = 0, \quad C_i(K) = C_i^{\text{base}} + K \cdot C_i^{\text{step}} \quad (\text{for } K \ge 1)$$
+
+---
+
+### Authoritative Final Confirmation Benchmark (TUM `fr2_xyz`, 8 Seeds, Budget = 15.0 ms)
+
+Evaluated across **6 Policies** and **8 Seeds** (`[42, 43, 44, 45, 46, 47, 48, 49]`) for 150 frames at $320 \times 240$ resolution (48 continuous trajectories, 7,200 total processed frames, zero NaN/Inf crashes):
+
+| Policy | Mean PSNR (dB) | Final PSNR (dB) | Mean SSIM | FPS | Map Size ($N_{\text{final}}$) |
+|:---|:---:|:---:|:---:|:---:|:---:|
+| **NO_OP** | 13.45 ± 0.02 | 11.75 ± 0.04 | 0.4378 | 61.3 | 119,257 |
+| **ERROR_ONLY** | 15.54 ± 0.02 | 12.77 ± 0.10 | 0.5708 | 8.0 | 105,845 |
+| **ERROR_INFLUENCE** | 16.37 ± 0.06 | 13.53 ± 0.26 | 0.7379 | 7.8 | 150,000 |
+| **ERROR_INFLUENCE_TEMPORAL** | 16.28 ± 0.07 | 13.51 ± 0.19 | 0.7345 | 7.7 | 150,000 |
+| **OURS (Pure Throttling)** | **19.24 ± 0.05** | **17.64 ± 0.50** | **0.8433** | **8.7** | **39,251** |
+| **FULL (100% Upper Bound)** | 21.03 ± 0.04 | 19.31 ± 0.68 | 0.8767 | 5.8 | 150,000 |
+
+### Paired Statistical Significance (OURS vs Each Baseline, $n=8$ Seeds)
+
+With $n=8$ independent seeds, the exact minimum two-sided Wilcoxon signed-rank $p$-value is $2 / 2^8 = \mathbf{0.0078}$. Under a single paired comparison per baseline hypothesis:
+
+| Comparison | $\Delta$ Mean PSNR [95% CI] | $p$-value | Cohen's $d$ | $\Delta$ Final PSNR [95% CI] | $\Delta$ SSIM |
+|:---|:---:|:---:|:---:|:---:|:---:|
+| **OURS vs `no_op`** | **+5.80 dB** [+5.76, +5.83] | **0.0078** :white_check_mark: | 111.39 | **+5.89 dB** [+5.51, +6.22] | +0.4055 |
+| **OURS vs `error_only`** | **+3.70 dB** [+3.65, +3.74] | **0.0078** :white_check_mark: | 54.98 | **+4.87 dB** [+4.48, +5.20] | +0.2725 |
+| **OURS vs `error_influence`** | **+2.87 dB** [+2.83, +2.92] | **0.0078** :white_check_mark: | 38.42 | **+4.11 dB** [+3.73, +4.48] | +0.1054 |
+| **OURS vs `error_influence_temporal`** | **+2.97 dB** [+2.92, +3.01] | **0.0078** :white_check_mark: | 41.87 | **+4.13 dB** [+3.75, +4.47] | +0.1088 |
+| **OURS vs `full` (Upper Bound)** | **-1.78 dB** [-1.83, -1.75] | **0.0078** :white_check_mark: | -29.00 | **-1.67 dB** [-2.28, -1.12] | -0.0334 |
+
+- **Substrate Realization Ratio**: OURS reaches **91.5%** of unconstrained FULL quality while maintaining real-time frame rates ($8.7\text{ FPS}$ vs $5.8\text{ FPS}$).
+- **Effect Size**: Cohen's $d = 38.42$ against the best selective baseline (`error_influence`), representing an overwhelming empirical effect.
+
+---
+
+### Component Ablation Study (5 Seeds $\times$ 150 Frames)
+
+A dedicated component ablation study on `tum_fr2_xyz` over 5 seeds identified the exact drivers of performance:
+
+| Condition | Configuration | Mean PSNR | $\Delta$ vs A0 | Final Map Size | Finding |
+|:---|:---|:---:|:---:|:---:|:---|
+| **A0** | Old Substrate (No warmup, no throttling, fixed $K=5$) | 15.53 dB | — | 140,997 | Uncontrolled densification bloats map |
+| **A1** | A0 + Age-Aware Warmup | 14.78 dB | -0.75 dB | 140,997 | **Harmful**: Pre-allocates budget to premature Gaussians |
+| **A2** | A1 + Coverage Throttling | 16.57 dB | +1.04 dB | 45,204 | **Helpful**: Halts densification in well-reconstructed regions |
+| **A3** | A2 + Backlog Throttling | 16.61 dB | +1.08 dB | 43,824 | **Helpful**: Caps un-optimized primitive queue |
+| **A4** | A3 + Offline Utility Predictor + Adaptive-K | 13.99 dB | -1.54 dB | 43,824 | **Harmful**: Offline pairwise loss & feature shift degrade ranking |
+| **OURS** | Pure Throttling (Coverage + Backlog, No Warmup, Fixed $K=5$) | **19.24 dB** | **+3.71 dB** | **39,251** | **Optimal**: Preserves budget for mature Gaussian refinement |
+
+> [!TIP]
+> **Scientific Takeaway**:
+> Map expansion throttling is the true critical mechanism in budgeted online 3DGS. By preventing the Gaussian map from growing exponentially ($39\text{K}$ vs $150\text{K}$ primitives), the fixed per-frame compute budget is focused on refining existing primitives rather than continuously re-initializing unrefined ones. Removal of counter-productive warmup and offline ranking models yielded an immediate $+3.71\text{ dB}$ surge over baseline.
+
+---
+
+## 13. Citation
 
 ```bibtex
 @article{adaptive3dgs2026,
@@ -300,3 +382,4 @@ $$T_{\text{frame}} \approx 7005\text{ ms}$$
   year={2026}
 }
 ```
+

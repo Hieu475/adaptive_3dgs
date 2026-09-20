@@ -17,8 +17,17 @@ from .rasterizer import render as rasterize_scene
 from .losses import total_loss, color_loss, depth_loss
 from .depth_render import render_depth_surface_aware
 from .importance import GaussianImportanceEstimator, Tier
-from .attribution import render_with_attribution, compute_gaussian_statistics
-from .scheduler import BudgetScheduler, OptimizationPolicy, estimate_gaussian_costs
+from .attribution import (
+    render_with_attribution,
+    compute_gaussian_statistics,
+    compute_fast_gaussian_statistics,
+)
+from .scheduler import (
+    BudgetScheduler,
+    OptimizationPolicy,
+    estimate_gaussian_costs,
+    estimate_gaussian_cost_components,
+)
 from .densification import (
     compute_error_masks, sample_candidates,
     create_gaussians_from_candidates, prune_low_value,
@@ -27,7 +36,10 @@ from .densification import (
 from .tracker import ICPTracker
 from .background_cache import FrozenBackgroundCache
 from .selective_optimizer import SelectiveAdam
+from .utility_features import extract_online_feature_tensor
+from .utility_predictor import FrozenUtilityPredictor
 from enum import Enum
+
 
 
 class ExecutionMode(str, Enum):
@@ -67,6 +79,15 @@ class OnlineReconstructionPipeline:
         self.config = self._merge_config(self._default_config(), config)
         self.device = device
         
+        # Memory Guard: Cap PyTorch allocation to protect OS and desktop compositor
+        if str(self.device).startswith('cuda') and torch.cuda.is_available():
+            max_vram_fraction = self.config.get('system', {}).get('max_vram_fraction', 0.70)
+            if max_vram_fraction is not None and 0.0 < max_vram_fraction <= 1.0:
+                try:
+                    torch.cuda.set_per_process_memory_fraction(max_vram_fraction, 0)
+                except (RuntimeError, ValueError):
+                    pass
+        
         # Core modules
         self.gaussian_model = GaussianModel(
             sh_degree=self.config['gaussian']['sh_degree'],
@@ -87,8 +108,39 @@ class OnlineReconstructionPipeline:
         
         # Frozen Background Cache for True Selective Optimization
         self.bg_cache = FrozenBackgroundCache(device=device)
+
+        # Learned Utility Predictor (Phase 4 / Phase 13)
+        self.utility_predictor: Optional[FrozenUtilityPredictor] = None
+        self._learned_utility_scores: Optional[torch.Tensor] = None
+        self._predicted_delta_q: Optional[torch.Tensor] = None
+        self._predicted_delta_t: Optional[torch.Tensor] = None
+        policy_cfg = self.config.get('scheduler', {}).get('policy', 'budget_aware')
+        use_learned = self.config.get('scheduler', {}).get('use_learned_utility', False)
+        if use_learned:
+            try:
+                seed = self.config.get('seed', 42)
+                self.utility_predictor = FrozenUtilityPredictor(seed=seed, device=device)
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Could not load FrozenUtilityPredictor for seed: {e}")
+                self.utility_predictor = None
         
+        # Optional LPIPS Perceptual Metric
+        self._lpips_metric = None
+        if self.config.get('rendering', {}).get('compute_lpips', False):
+            try:
+                from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
+                self._lpips_metric = LearnedPerceptualImagePatchSimilarity(net_type='alex', normalize=True).to(device)
+                self._lpips_metric.eval()
+                for p in self._lpips_metric.parameters():
+                    p.requires_grad = False
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning(f"Could not load LPIPS metric: {e}")
+                self._lpips_metric = None
+
         # State
+
         self.frame_count = 0
         self.current_pose = torch.eye(4, device=device)
         self.intrinsics: Optional[torch.Tensor] = None
@@ -107,16 +159,27 @@ class OnlineReconstructionPipeline:
     @staticmethod
     def _default_config() -> Dict:
         return {
-            'gaussian': {'sh_degree': 0, 'initial_opacity': 0.5, 'max_gaussians': 500000},
+            'gaussian': {
+                'sh_degree': 0,
+                'initial_opacity': 0.5,
+                'max_gaussians': 500000,
+                'init_refine_steps': 0,
+                'init_warmup_mature': False,
+            },
+            'system': {
+                'max_vram_fraction': 0.70,
+                'empty_cache_frequency': 0,
+            },
             'rendering': {
                 'tile_size': 16,
                 'image_width': 640,
                 'image_height': 480,
-                'use_surface_aware_depth': True,
+                'use_surface_aware_depth': False,
                 'depth_threshold_opaque': 0.5,
                 'attribution_top_k': 8,
+                'use_fast_attribution': True,
             },
-            'losses': {'weight_color': 1.0, 'weight_depth': 0.5, 'weight_normal': 0.1, 'weight_regularization': 0.01},
+            'losses': {'weight_color': 0.8, 'weight_depth': 0.5, 'weight_ssim': 0.2, 'weight_normal': 0.1, 'weight_regularization': 0.01},
             'importance': {'depth_error': 1.0, 'color_error': 1.0, 'normal_error': 0.5, 'visibility': 0.1, 'temporal': 0.5, 'screen_space': 0.2},
             'scheduler': {
                 'gpu_budget_ms': 16.6,
@@ -125,6 +188,10 @@ class OnlineReconstructionPipeline:
                 'policy': 'budget_aware',
                 'optimize_ratio': 0.5,
                 'cost_per_gaussian_us': 0.5,
+                'enable_warmup': False,  # Ablation: warmup is harmful (-0.75 dB)
+                'warmup_steps': 3,
+                'warmup_budget_ratio': 0.20,
+                'warmup_k': 2,
             },
             'densification': {
                 'max_new_per_frame': 500,
@@ -137,8 +204,15 @@ class OnlineReconstructionPipeline:
                 'lambda_color': 1.0,
                 'lambda_depth': 1.0,
                 'lambda_transmission': 0.5,
+                'enable_coverage_throttling': True,
+                'throttle_coverage_threshold': 0.90,
+                'throttle_factor': 0.20,
+                'throttle_error_threshold_mult': 1.5,
             },
-            'training': {'learning_rate': {'position': 1.6e-4, 'scale': 5e-3, 'rotation': 1e-3, 'opacity': 5e-2, 'sh': 2.5e-3}},
+            'training': {
+                'n_micro_steps': 5,
+                'learning_rate': {'position': 4.0e-4, 'scale': 5e-3, 'rotation': 1e-3, 'opacity': 5e-2, 'sh': 1.0e-2}
+            },
         }
     
     @classmethod
@@ -260,8 +334,48 @@ class OnlineReconstructionPipeline:
         self._setup_optimizer()
         self.initialized = True
         self.frame_count = 1
+
+        # Frame-0 Map Refinement Burst (fits initial unprojected primitives to frame 0)
+        init_refine_steps = self.config.get('gaussian', {}).get('init_refine_steps', 0)
+        if init_refine_steps > 0 and self.optimizer is not None:
+            weights = {
+                'color': self.config.get('losses', {}).get('weight_color', 0.8),
+                'depth': self.config.get('losses', {}).get('weight_depth', 0.5),
+                'ssim': self.config.get('losses', {}).get('weight_ssim', 0.2),
+            }
+            tile_size = self.config.get('rendering', {}).get('tile_size', 16)
+            for _ in range(init_refine_steps):
+                self.optimizer.zero_grad()
+                cov3D = self.gaussian_model.build_covariance()
+                rendered = rasterize_scene(
+                    means3D=self.gaussian_model.positions,
+                    cov3D=cov3D,
+                    colors=self.gaussian_model.get_colors(),
+                    opacities=self.gaussian_model.opacities.squeeze(-1),
+                    extrinsics=self.current_pose,
+                    intrinsics=self.intrinsics,
+                    image_width=W,
+                    image_height=H,
+                    tile_size=tile_size,
+                )
+                d_mask = (rendered['depth'] > 0) & (depth > 0)
+                losses = total_loss(
+                    rendered['color'], rgb,
+                    rendered['depth'], depth,
+                    weights,
+                    depth_valid_mask=d_mask,
+                )
+                if losses['total'].requires_grad:
+                    losses['total'].backward()
+                    self.optimizer.step()
+
+        # Set update_counts of initial primitives to warmup_steps so they enter stream mature
+        if hasattr(self.gaussian_model, 'state_store') and self.gaussian_model.state_store is not None:
+            if init_refine_steps > 0 or self.config.get('gaussian', {}).get('init_warmup_mature', False):
+                warmup_steps = self.config.get('scheduler', {}).get('warmup_steps', 3)
+                self.gaussian_model.state_store.update_counts.fill_(warmup_steps)
         
-        print(f"[Init] Created {self.gaussian_model.num_gaussians} Gaussians from first frame")
+        print(f"[Init] Created {self.gaussian_model.num_gaussians} Gaussians from first frame (refine_steps={init_refine_steps})")
     
     def process_frame(
         self,
@@ -296,25 +410,53 @@ class OnlineReconstructionPipeline:
             self.current_pose = self.tracker.track_frame(rgb, depth, self.gaussian_model).to(self.device)
         
         # === 2. Render Current Map (with per-Gaussian attribution) ===
+        use_fast_attribution = self.config['rendering'].get(
+            'use_fast_attribution',
+            self.config.get('rendering', {}).get('backend', 'gsplat') == 'gsplat'
+        )
         with torch.no_grad():
             cov3D = self.gaussian_model.build_covariance()
-            render_result = render_with_attribution(
-                means3D=self.gaussian_model.positions,
-                cov3D=cov3D,
-                colors=self.gaussian_model.get_colors(),
-                opacities=self.gaussian_model.opacities.squeeze(-1),
-                extrinsics=self.current_pose,
-                intrinsics=self.intrinsics,
-                image_width=W,
-                image_height=H,
-                tile_size=self.config['rendering']['tile_size'],
-                top_k=self.config['rendering'].get('attribution_top_k', 8),
-            )
+            if self.gaussian_model.sh_degree > 0:
+                from .rasterizer import _view_directions
+                current_dirs = _view_directions(self.gaussian_model.positions, self.current_pose)
+            else:
+                current_dirs = None
+            current_colors = self.gaussian_model.get_colors(current_dirs)
+
+            if use_fast_attribution:
+                renderer_backend = self.config.get('rendering', {}).get(
+                    'backend', 'gsplat' if str(self.device).startswith('cuda') else 'reference'
+                )
+                render_result = rasterize_scene(
+                    means3D=self.gaussian_model.positions,
+                    cov3D=cov3D,
+                    colors=current_colors,
+                    opacities=self.gaussian_model.opacities.squeeze(-1),
+                    extrinsics=self.current_pose,
+                    intrinsics=self.intrinsics,
+                    image_width=W,
+                    image_height=H,
+                    tile_size=self.config['rendering']['tile_size'],
+                    backend=renderer_backend,
+                )
+            else:
+                render_result = render_with_attribution(
+                    means3D=self.gaussian_model.positions,
+                    cov3D=cov3D,
+                    colors=current_colors,
+                    opacities=self.gaussian_model.opacities.squeeze(-1),
+                    extrinsics=self.current_pose,
+                    intrinsics=self.intrinsics,
+                    image_width=W,
+                    image_height=H,
+                    tile_size=self.config['rendering']['tile_size'],
+                    top_k=self.config['rendering'].get('attribution_top_k', 8),
+                )
             
             rendered_color = render_result['color']  # (H, W, 3)
             transmission = render_result['transmission']  # (H, W)
             
-            if self.config['rendering'].get('use_surface_aware_depth', True):
+            if self.config['rendering'].get('use_surface_aware_depth', False):
                 depth_result = render_depth_surface_aware(
                     means3D=self.gaussian_model.positions,
                     normals=self.gaussian_model._normals,
@@ -332,18 +474,31 @@ class OnlineReconstructionPipeline:
                 rendered_depth = render_result['depth']  # (H, W)
         
         # === 3. Per-Gaussian Error Attribution ===
-        # Compute true per-Gaussian statistics from pixel-level contributions
+        # Compute true per-Gaussian statistics
         N = self.gaussian_model.num_gaussians
         
-        gaussian_stats = compute_gaussian_statistics(
-            rendered_color=rendered_color,
-            rendered_depth=rendered_depth,
-            gt_color=rgb,
-            gt_depth=depth,
-            contrib_weights=render_result['contrib_weights'],
-            contrib_indices=render_result['contrib_indices'],
-            n_gaussians=N,
-        )
+        if use_fast_attribution:
+            gaussian_stats = compute_fast_gaussian_statistics(
+                means3D=self.gaussian_model.positions,
+                cov3D=cov3D,
+                opacities=self.gaussian_model.opacities.squeeze(-1),
+                rendered_color=rendered_color,
+                rendered_depth=rendered_depth,
+                gt_color=rgb,
+                gt_depth=depth,
+                extrinsics=self.current_pose,
+                intrinsics=self.intrinsics,
+            )
+        else:
+            gaussian_stats = compute_gaussian_statistics(
+                rendered_color=rendered_color,
+                rendered_depth=rendered_depth,
+                gt_color=rgb,
+                gt_depth=depth,
+                contrib_weights=render_result['contrib_weights'],
+                contrib_indices=render_result['contrib_indices'],
+                n_gaussians=N,
+            )
         
         per_gaussian_color_err = gaussian_stats['color_error']      # (N,)
         per_gaussian_depth_err = gaussian_stats['depth_error']      # (N,)
@@ -378,16 +533,33 @@ class OnlineReconstructionPipeline:
         # === 5. Densification ===
         dense_cfg = self.config['densification']
         
-        # Adaptive thresholds or fixed thresholds
+        # Compute scene coverage from transmission (< 0.5 indicates solid geometry coverage)
+        if depth_valid.any():
+            current_coverage = float((transmission[depth_valid] < 0.5).float().mean().item())
+        else:
+            current_coverage = float((transmission < 0.5).float().mean().item())
+
+        enable_throttling = dense_cfg.get('enable_coverage_throttling', True)
+        thresh_target = dense_cfg.get('throttle_coverage_threshold', 0.90)
+        max_multiplier = dense_cfg.get('throttle_error_threshold_mult', 1.5)
+        if enable_throttling and current_coverage >= thresh_target:
+            thresh_multiplier = max_multiplier
+        elif enable_throttling and current_coverage > 0.80:
+            scale_range = max(thresh_target - 0.80, 1e-4)
+            thresh_multiplier = 1.0 + (max_multiplier - 1.0) * ((current_coverage - 0.80) / scale_range)
+        else:
+            thresh_multiplier = 1.0
+
+        # Adaptive thresholds or fixed thresholds (scaled by coverage-aware multiplier)
         if dense_cfg.get('use_adaptive_thresholds', True):
             depth_thresh, color_thresh = self.scheduler.adaptive_threshold(
                 depth_errors=depth_err[depth_valid] if depth_valid.any() else torch.tensor([0.05], device=self.device),
                 color_errors=color_err,
-                k=dense_cfg.get('adaptive_k', 2.0),
+                k=dense_cfg.get('adaptive_k', 2.0) * thresh_multiplier,
             )
         else:
-            color_thresh = dense_cfg['error_threshold_color']
-            depth_thresh = dense_cfg['error_threshold_depth']
+            color_thresh = dense_cfg['error_threshold_color'] * thresh_multiplier
+            depth_thresh = dense_cfg['error_threshold_depth'] * thresh_multiplier
 
         error_masks = compute_error_masks(
             color_err, depth_err, transmission,
@@ -396,10 +568,18 @@ class OnlineReconstructionPipeline:
             transmission_threshold=dense_cfg['transmission_threshold'],
         )
         
+        n_warmup_current = None
+        if hasattr(self.gaussian_model, 'update_counts'):
+            warmup_steps = self.config.get('scheduler', {}).get('warmup_steps', 3)
+            n_warmup_current = int((self.gaussian_model.update_counts < warmup_steps).sum().item())
+
         max_new = min(
             dense_cfg['max_new_per_frame'],
             self.scheduler.compute_max_new_gaussians(
-                n_error_pixels=int(error_masks['combined_mask'].sum().item())
+                n_error_pixels=int(error_masks['combined_mask'].sum().item()),
+                current_coverage=current_coverage if enable_throttling else None,
+                n_warmup=n_warmup_current if enable_throttling else None,
+                max_warmup_queue=self.config.get('scheduler', {}).get('max_warmup_queue', 500),
             ),
             self.config['gaussian']['max_gaussians'] - self.gaussian_model.num_gaussians,
         )
@@ -426,7 +606,7 @@ class OnlineReconstructionPipeline:
                     initial_opacity=self.config['gaussian'].get('initial_opacity', 0.5),
                 )
                 if new_gaussians['xyz'].shape[0] > 0:
-                    self.gaussian_model.add_gaussians(new_gaussians)
+                    self.gaussian_model.add_gaussians(new_gaussians, frame_idx=self.frame_count)
                     self.importance_estimator.expand_buffers(
                         new_gaussians['xyz'].shape[0], self.device
                     )
@@ -449,19 +629,30 @@ class OnlineReconstructionPipeline:
             ])
             tiers = self.importance_estimator.classify_tier(importance)
         
-        # Estimate per-Gaussian compute costs (A2: Controlled Cost Model)
+        # Estimate per-Gaussian compute costs (A2: Controlled Cost Model with K and backend awareness)
         use_cost_model = self.config.get('scheduler', {}).get('use_cost_model', True)
         use_attribution = self.config.get('importance', {}).get('use_attribution', True)
+        n_micro_steps = self.config.get('training', {}).get('n_micro_steps', 5)
+        renderer_backend = self.config.get('rendering', {}).get('backend', 'gsplat')
+
         if not use_cost_model:
-            cost_estimates = torch.full((N_updated,), 0.5, device=self.device)
+            base_costs = torch.full((N_updated,), 0.5, device=self.device)
+            step_costs = torch.full((N_updated,), 0.5, device=self.device)
+            cost_estimates = base_costs + float(n_micro_steps) * step_costs
         else:
-            cost_estimates = estimate_gaussian_costs(
-                screen_areas=getattr(self.importance_estimator, '_screen_areas', None) if use_attribution else None,
+            sched_cfg = self.config.get('scheduler', {})
+            base_costs, step_costs = estimate_gaussian_cost_components(
+                screen_areas=getattr(self.importance_estimator, '_screen_areas', None) if (use_attribution and renderer_backend != 'gsplat') else None,
                 n_gaussians=N_updated,
-                base_cost_us=self.config['scheduler'].get('cost_per_gaussian_us', 0.5),
+                base_cost_us=sched_cfg.get('cost_per_gaussian_us', 0.10 if renderer_backend == 'gsplat' else 0.5),
+                area_cost_factor=sched_cfg.get('area_cost_factor', 0.0 if renderer_backend == 'gsplat' else 0.002),
+                cost_backward_per_step_us=sched_cfg.get('cost_backward_per_step_us', 0.05 if renderer_backend == 'gsplat' else 0.35),
+                cost_optimizer_per_step_us=sched_cfg.get('cost_optimizer_per_step_us', 0.03 if renderer_backend == 'gsplat' else 0.15),
                 sh_degree=self.gaussian_model.sh_degree,
+                backend=renderer_backend,
                 device=self.device,
             )
+            cost_estimates = base_costs + float(n_micro_steps) * step_costs
         
         policy = self.config['scheduler'].get('policy', 'budget_aware')
         use_knapsack = self.config.get('scheduler', {}).get('use_knapsack', True)
@@ -472,12 +663,41 @@ class OnlineReconstructionPipeline:
         
         error_scores = None
         error_influence_scores = None
+        error_influence_temporal_scores = None
         if self.importance_estimator._running_depth_error is not None and self.importance_estimator._running_color_error is not None:
             error_scores = self.importance_estimator._running_depth_error + self.importance_estimator._running_color_error
-            error_influence_scores = self.importance_estimator.compute_error_influence_score()
+            error_influence_scores = self.importance_estimator.compute_error_influence_score(use_temporal=False)
+            error_influence_temporal_scores = self.importance_estimator.compute_error_influence_score(use_temporal=True)
         
         top_k = self.config['scheduler'].get('top_k', None)
         binary_threshold = self.config['scheduler'].get('binary_threshold', 0.5)
+
+        # Warm-up configuration (Age-Aware Guaranteed Warm-up)
+        sched_cfg = self.config.get('scheduler', {})
+        enable_warmup = sched_cfg.get('enable_warmup', True)
+        warmup_steps = sched_cfg.get('warmup_steps', 3)
+        warmup_budget_ratio = sched_cfg.get('warmup_budget_ratio', 0.20) if enable_warmup else 0.0
+        warmup_k = sched_cfg.get('warmup_k', 2)
+
+        # Ensure visibility mask matches N_updated
+        if visibility_mask.shape[0] < N_updated:
+            visibility_mask = torch.cat([
+                visibility_mask,
+                torch.ones(N_updated - visibility_mask.shape[0], dtype=torch.bool, device=self.device)
+            ])
+        update_counts = self.gaussian_model.update_counts
+
+        # Compute learned utility predictions for current frame Gaussians if predictor is active
+        if self.utility_predictor is not None:
+            feat_tensor = extract_online_feature_tensor(self, N_updated)
+            pred_out = self.utility_predictor.predict_tensor(feat_tensor)
+            raw_u = pred_out['predicted_utility']
+            if raw_u.numel() > 0 and (raw_u <= 0).all():
+                self._learned_utility_scores = raw_u - raw_u.min() + 1e-4
+            else:
+                self._learned_utility_scores = raw_u
+            self._predicted_delta_q = pred_out['predicted_delta_q']
+            self._predicted_delta_t = pred_out['predicted_delta_t']
 
         if getattr(self, '_custom_selector_fn', None) is not None:
             optimize_mask = self._custom_selector_fn(self, N_updated)
@@ -490,20 +710,66 @@ class OnlineReconstructionPipeline:
                 cost_estimates=cost_estimates,
                 error_scores=error_scores,
                 error_influence_scores=error_influence_scores,
+                error_influence_temporal_scores=error_influence_temporal_scores,
                 ratio=ratio,
                 top_k=top_k,
                 frame_idx=self.frame_count,
                 binary_threshold=binary_threshold,
                 utility_scores=getattr(self, '_learned_utility_scores', None),
                 seed=self.config.get('seed', 42),
+                update_counts=update_counts if enable_warmup else None,
+                visibility_mask=visibility_mask if enable_warmup else None,
+                warmup_steps=warmup_steps,
+                warmup_budget_ratio=warmup_budget_ratio,
             )
+        use_adaptive_k = self.config.get('training', {}).get('use_adaptive_k', False)
+        k_alloc = None
+        if policy in ("no_op", OptimizationPolicy.NO_OP.value):
+            optimize_mask = torch.zeros(N_updated, dtype=torch.bool, device=self.device)
+            k_alloc = None
+        elif policy in ("full", OptimizationPolicy.FULL.value):
+            optimize_mask = torch.ones(N_updated, dtype=torch.bool, device=self.device)
+            k_alloc = None
+        elif use_adaptive_k and self.optimizer is not None and policy in ("ours", "budget_aware", OptimizationPolicy.OURS.value, OptimizationPolicy.BUDGET_AWARE.value):
+            if policy in ("ours", OptimizationPolicy.OURS.value) and self._learned_utility_scores is not None:
+                step_importance = self._learned_utility_scores
+            elif error_influence_temporal_scores is not None:
+                step_importance = error_influence_temporal_scores
+            elif error_influence_scores is not None:
+                step_importance = error_influence_scores
+            else:
+                step_importance = importance
+
+            k_alloc = self.scheduler.allocate_adaptive_micro_steps(
+                importance_scores=step_importance,
+                base_costs=base_costs,
+                step_costs=step_costs,
+                max_k=self.config.get('training', {}).get('n_micro_steps', 5),
+                update_counts=update_counts if enable_warmup else None,
+                visibility_mask=visibility_mask if enable_warmup else None,
+                warmup_steps=warmup_steps,
+                warmup_budget_ratio=warmup_budget_ratio,
+                warmup_k=warmup_k,
+            )
+            optimize_mask = (k_alloc > 0)
+        else:
+            k_alloc = None
+
         self._last_optimize_mask = optimize_mask
         
         # === 7. True Selective Optimization with Frozen Background Cache (R21/R29) ===
-        n_optimized = 0
+        n_optimized = int(optimize_mask.sum().item()) if optimize_mask is not None else 0
         opt_loss_val = 0.0
         cache_time = 0.0
+        n_cache_rebuilds = 0
         opt_time = 0.0
+        
+        if k_alloc is not None and (k_alloc > 0).any():
+            mean_k = float(k_alloc[k_alloc > 0].float().mean().item())
+        elif n_optimized > 0:
+            mean_k = float(self.config.get('training', {}).get('n_micro_steps', 5))
+        else:
+            mean_k = 0.0
         
         if optimize_mask.any() and self.optimizer is not None:
             # 1. Build / refresh background cache for frozen Gaussians once per frame
@@ -520,47 +786,78 @@ class OnlineReconstructionPipeline:
                     tile_size=self.config['rendering']['tile_size'],
                 )
                 cache_time = time.time() - c_start
+                n_cache_rebuilds = 1
             else:
                 self.bg_cache.invalidate()
                 
-            # 2. Pure Selective Optimization Step (M only)
+            # 2. Pure Selective Optimization Step (M only) with Multi-Step Convergence
             opt_start = time.time()
-            self.optimizer.zero_grad()
-            active_subset = self.gaussian_model.get_optimization_subset(optimize_mask)
-            
-            composite_opt = self.bg_cache.composite_with_active(
-                active_subset=active_subset,
-                extrinsics=self.current_pose,
-                intrinsics=self.intrinsics,
-                image_width=W,
-                image_height=H,
-                tile_size=self.config['rendering']['tile_size'],
-            )
-            
-            rendered_opt_color = composite_opt['color']
-            rendered_opt_depth = composite_opt['depth']
-            depth_valid_mask = (rendered_opt_depth > 0) & (depth > 0)
-            
-            # 3. Compute loss
+            n_micro_steps = int(k_alloc.max().item()) if (use_adaptive_k and k_alloc is not None and k_alloc.numel() > 0) else self.config.get('training', {}).get('n_micro_steps', 5)
             weights = {
-                'color': self.config['losses']['weight_color'],
-                'depth': self.config['losses']['weight_depth'],
+                'color': self.config.get('losses', {}).get('weight_color', 0.8),
+                'depth': self.config.get('losses', {}).get('weight_depth', 0.5),
+                'ssim': self.config.get('losses', {}).get('weight_ssim', 0.2),
             }
-            losses = total_loss(
-                rendered_opt_color, rgb,
-                rendered_opt_depth, depth,
-                weights,
-                depth_valid_mask=depth_valid_mask,
-            )
             
-            # 4. Backward: only computes gradients for the active subset M <= N
-            if losses['total'].requires_grad:
-                losses['total'].backward()
-                # 5. Selective Optimizer update (O(M) arithmetic & memory bandwidth)
-                self.optimizer.step(active_idx=active_subset['indices'])
-                n_optimized = optimize_mask.sum().item()
-            else:
-                n_optimized = 0
+            n_optimized = 0
+            n_gaussians = self.gaussian_model.num_gaussians
+            for step_i in range(n_micro_steps):
+                step_mask = (k_alloc > step_i) if (use_adaptive_k and k_alloc is not None) else optimize_mask
+                if not step_mask.any():
+                    break
+
+                # Progressive Background Caching (True Adaptive-K Compute Scaling):
+                # When primitives graduate at step_i (k_alloc == step_i), absorb them into
+                # the frozen background cache with their latest updated parameters.
+                # active_subset then strictly extracts M_k <= M elements for forward & backward.
+                if use_adaptive_k and k_alloc is not None and step_i > 0 and (k_alloc[:n_gaussians] == step_i).any():
+                    frozen_mask = (k_alloc[:n_gaussians] <= step_i)
+                    rb_start = time.time()
+                    self.bg_cache.build_cache(
+                        model=self.gaussian_model,
+                        frozen_mask=frozen_mask,
+                        extrinsics=self.current_pose,
+                        intrinsics=self.intrinsics,
+                        image_width=W,
+                        image_height=H,
+                        tile_size=self.config['rendering']['tile_size'],
+                    )
+                    cache_time += (time.time() - rb_start)
+                    n_cache_rebuilds += 1
+
+                self.optimizer.zero_grad()
+                # Active subset contains strictly {i | K_i > step_i} (O(M_k) backward compute)
+                active_subset = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=self.current_pose)
+                
+                composite_opt = self.bg_cache.composite_with_active(
+                    active_subset=active_subset,
+                    extrinsics=self.current_pose,
+                    intrinsics=self.intrinsics,
+                    image_width=W,
+                    image_height=H,
+                    tile_size=self.config['rendering']['tile_size'],
+                )
+                
+                rendered_opt_color = composite_opt['color']
+                rendered_opt_depth = composite_opt['depth']
+                depth_valid_mask = (rendered_opt_depth > 0) & (depth > 0)
+                
+                losses = total_loss(
+                    rendered_opt_color, rgb,
+                    rendered_opt_depth, depth,
+                    weights,
+                    depth_valid_mask=depth_valid_mask,
+                )
+                
+                # 4. Backward: computes gradients strictly for active_subset M_k
+                if losses['total'].requires_grad:
+                    losses['total'].backward()
+                    # 5. Selective Optimizer update: updates strictly M_k active parameters
+                    self.optimizer.step(active_idx=active_subset['indices'])
+                    n_optimized = max(n_optimized, step_mask.sum().item())
+                else:
+                    break
+                    
             opt_loss_val = losses['total'].item()
             opt_time = time.time() - opt_start
         
@@ -569,21 +866,54 @@ class OnlineReconstructionPipeline:
         if n_optimized > 0:
             with torch.no_grad():
                 cov3D_post = self.gaussian_model.build_covariance()
-                post_render = render_with_attribution(
+                if self.gaussian_model.sh_degree > 0:
+                    from .rasterizer import _view_directions
+                    post_dirs = _view_directions(self.gaussian_model.positions, self.current_pose)
+                else:
+                    post_dirs = None
+                post_render = rasterize_scene(
                     means3D=self.gaussian_model.positions,
                     cov3D=cov3D_post,
-                    colors=self.gaussian_model.get_colors(),
+                    colors=self.gaussian_model.get_colors(post_dirs),
                     opacities=self.gaussian_model.opacities.squeeze(-1),
                     extrinsics=self.current_pose,
                     intrinsics=self.intrinsics,
                     image_width=W,
                     image_height=H,
                     tile_size=self.config['rendering']['tile_size'],
-                    top_k=self.config['rendering'].get('attribution_top_k', 8),
                 )
                 rendered_color_post = post_render['color']
         else:
             rendered_color_post = rendered_color
+
+        # Synchronize StateStore update counts and signals (Age-Aware Warmup lifecycle)
+        if hasattr(self.gaussian_model, 'state_store') and self.gaussian_model.state_store is not None:
+            padded_color_err = per_gaussian_color_err
+            padded_depth_err = per_gaussian_depth_err
+            padded_vis = visibility_mask
+            if padded_color_err.shape[0] < N_updated:
+                padded_color_err = torch.cat([
+                    padded_color_err,
+                    torch.zeros(N_updated - padded_color_err.shape[0], device=self.device)
+                ])
+            if padded_depth_err.shape[0] < N_updated:
+                padded_depth_err = torch.cat([
+                    padded_depth_err,
+                    torch.zeros(N_updated - padded_depth_err.shape[0], device=self.device)
+                ])
+            if padded_vis.shape[0] < N_updated:
+                padded_vis = torch.cat([
+                    padded_vis,
+                    torch.ones(N_updated - padded_vis.shape[0], dtype=torch.bool, device=self.device)
+                ])
+            self.gaussian_model.state_store.update_frame(
+                frame_idx=self.frame_count,
+                rgb_errors=padded_color_err,
+                depth_errors=padded_depth_err,
+                visibility_mask=padded_vis,
+                optimized_mask=optimize_mask,
+                positions=self.gaussian_model.positions.detach(),
+            )
 
         # === 8. Pruning ===
         prune_low_value(
@@ -613,18 +943,22 @@ class OnlineReconstructionPipeline:
             actual_frame_ms=frame_time * 1000.0,
             actual_opt_ms=opt_time * 1000.0,
             n_optimized=n_optimized,
+            actual_cache_ms=cache_time * 1000.0,
+            n_cache_rebuilds=n_cache_rebuilds,
         )
         
         # Compute quality metrics (pre and post optimization)
         with torch.no_grad():
+            if depth_valid.any():
+                mse_pre = ((rendered_color[depth_valid] - rgb[depth_valid]) ** 2).mean() + 1e-8
+                mse_post = ((rendered_color_post[depth_valid] - rgb[depth_valid]) ** 2).mean() + 1e-8
+            else:
+                mse_pre = ((rendered_color - rgb) ** 2).mean() + 1e-8
+                mse_post = ((rendered_color_post - rgb) ** 2).mean() + 1e-8
             # Pre-optimization PSNR (diagnostic)
-            psnr_pre = -10 * torch.log10(
-                ((rendered_color - rgb) ** 2).mean() + 1e-8
-            ).item()
+            psnr_pre = -10 * torch.log10(mse_pre).item()
             # Post-optimization PSNR (primary metric)
-            psnr_post = -10 * torch.log10(
-                ((rendered_color_post - rgb) ** 2).mean() + 1e-8
-            ).item()
+            psnr_post = -10 * torch.log10(mse_post).item()
             psnr = psnr_post  # Primary metric is post-optimization
             depth_l1 = depth_err[depth_valid].mean().item() if depth_valid.any() else 0.0
             
@@ -643,6 +977,12 @@ class OnlineReconstructionPipeline:
                 return ssim_map.mean().item()
             
             ssim = _compute_ssim_simple(rendered_color_post, rgb)
+            
+            lpips_val = 0.0
+            if self._lpips_metric is not None:
+                img_pred = rendered_color_post.permute(2, 0, 1).unsqueeze(0).clamp(0.0, 1.0)
+                img_gt = rgb.permute(2, 0, 1).unsqueeze(0).clamp(0.0, 1.0)
+                lpips_val = float(self._lpips_metric(img_pred, img_gt).item())
         
         budget_ms = self.config['scheduler'].get('gpu_budget_ms', 16.6)
         budget_violated = (frame_time * 1000.0) > budget_ms if budget_ms > 0 else False
@@ -654,10 +994,13 @@ class OnlineReconstructionPipeline:
             'psnr_pre': psnr_pre,
             'psnr_post': psnr_post,
             'ssim': ssim,
+            'lpips': lpips_val,
             'depth_l1': depth_l1,
             'color_loss': per_gaussian_color_err.mean().item(),
             'n_gaussians': self.gaussian_model.num_gaussians,
             'n_optimized': n_optimized,
+            'mean_k': mean_k,
+            'peak_vram_mb': float(torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)) if str(self.device).startswith('cuda') and torch.cuda.is_available() else 0.0,
             'n_tier_a': (tiers == Tier.A).sum().item(),
             'n_tier_b': (tiers == Tier.B).sum().item(),
             'n_tier_c': (tiers == Tier.C).sum().item(),
@@ -677,11 +1020,28 @@ class OnlineReconstructionPipeline:
             'importance_min': importance.min().item() if importance.numel() > 0 else 0.0,
             'importance_max': importance.max().item() if importance.numel() > 0 else 0.0,
             'avg_screen_area': per_gaussian_screen_area.mean().item(),
+            # Coverage & Warmup metrics
+            'coverage': current_coverage,
+            'n_warmup': int(((update_counts < warmup_steps) & visibility_mask[:N_updated]).sum().item()) if enable_warmup else 0,
+            'n_warmup_optimized': int((optimize_mask[:N_updated] & (update_counts < warmup_steps) & visibility_mask[:N_updated]).sum().item()) if enable_warmup else 0,
         }
         self.metrics_history.append(metrics)
         self.frame_count += 1
+
+        # Periodic VRAM hygiene to prevent fragmentation and desktop lag
+        empty_cache_freq = self.config.get('system', {}).get('empty_cache_frequency', 0)
+        if empty_cache_freq > 0 and self.frame_count % empty_cache_freq == 0:
+            if str(self.device).startswith('cuda') and torch.cuda.is_available():
+                torch.cuda.empty_cache()
         
         return metrics
+
+    def cleanup(self):
+        """Release cached GPU memory and optimizer states."""
+        self.optimizer = None
+        self.bg_cache.invalidate()
+        if str(self.device).startswith('cuda') and torch.cuda.is_available():
+            torch.cuda.empty_cache()
     
     def get_importance_diagnostics(self) -> Dict[str, torch.Tensor]:
         """Expose current research state and per-Gaussian diagnostics.

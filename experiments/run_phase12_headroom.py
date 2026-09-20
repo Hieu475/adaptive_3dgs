@@ -45,7 +45,9 @@ if str(REPO_ROOT) not in sys.path:
 from research.pipeline import OnlineReconstructionPipeline
 from research.phase10_runtime import load_phase10_sequence
 from research.attribution import render_with_attribution
+from research.rasterizer import render as rasterize_scene
 from research.densification import compute_depth_adaptive_scale
+from research.reproducibility import create_provenance_manifest
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -69,7 +71,7 @@ def build_pipeline_config(
     init_stride: int = 2,
     scale_mode: str = "depth_adaptive",
     initial_scale: float = 0.02,
-    scale_pixel_multiplier: float = 1.0,
+    scale_pixel_multiplier: float = 1.5,
     max_new_per_frame: int = 4000,
     max_gaussians: int = 150000,
     budget_ms: float = BUDGET_MS,
@@ -82,7 +84,7 @@ def build_pipeline_config(
         "seed": seed,
         "gaussian": {
             "sh_degree": 0,
-            "initial_opacity": 0.5,
+            "initial_opacity": 0.8,
             "max_gaussians": max_gaussians,
             "initial_scale": initial_scale,
             "init_stride": init_stride,
@@ -93,7 +95,7 @@ def build_pipeline_config(
             "tile_size": 16,
             "image_width": W,
             "image_height": H,
-            "use_surface_aware_depth": True,
+            "use_surface_aware_depth": False,
             "attribution_top_k": 4,
         },
         "scheduler": {
@@ -121,7 +123,7 @@ def compute_coverage(
     """Compute pixel coverage: fraction of pixels with any Gaussian contribution > ε."""
     with torch.no_grad():
         cov3D = pipeline.gaussian_model.build_covariance()
-        rend = render_with_attribution(
+        rend = rasterize_scene(
             means3D=pipeline.gaussian_model.positions,
             cov3D=cov3D,
             colors=pipeline.gaussian_model.get_colors(),
@@ -131,7 +133,6 @@ def compute_coverage(
             image_width=W,
             image_height=H,
             tile_size=16,
-            top_k=4,
         )
         # Pixel is "covered" if transmittance < 1 - ε  (i.e., at least one
         # Gaussian contributed meaningfully)
@@ -152,7 +153,7 @@ def compute_quality_metrics(
     """Render and compute PSNR/SSIM/DepthL1 for a given frame."""
     with torch.no_grad():
         cov3D = pipeline.gaussian_model.build_covariance()
-        rend = render_with_attribution(
+        rend = rasterize_scene(
             means3D=pipeline.gaussian_model.positions,
             cov3D=cov3D,
             colors=pipeline.gaussian_model.get_colors(),
@@ -162,13 +163,16 @@ def compute_quality_metrics(
             image_width=W,
             image_height=H,
             tile_size=16,
-            top_k=4,
         )
         rendered_color = rend["color"]
         rendered_depth = rend["depth"]
 
-        # PSNR
-        mse = ((rendered_color - rgb) ** 2).mean() + 1e-8
+        # PSNR (evaluated on valid surface geometry: depth > 0)
+        valid = depth > 0
+        if valid.any():
+            mse = ((rendered_color[valid] - rgb[valid]) ** 2).mean() + 1e-8
+        else:
+            mse = ((rendered_color - rgb) ** 2).mean() + 1e-8
         psnr = float(-10.0 * torch.log10(mse).item())
 
         # SSIM (simple global)
@@ -522,6 +526,7 @@ def run_experiment(
     device: str,
     output_dir: Path,
     decomposition: bool = False,
+    budget_ms: float = BUDGET_MS,
 ):
     """Generic experiment runner for R1/R2/R3/R4 stages."""
     print(f"\n{'=' * 70}")
@@ -529,6 +534,7 @@ def run_experiment(
     print(f"  Configs: {config_names}")
     print(f"  Policies: {policies}")
     print(f"  Frames: {n_frames}")
+    print(f"  Budget: {budget_ms} ms")
     print(f"{'=' * 70}")
 
     exp_frames = frames[:min(n_frames + 1, len(frames))]
@@ -554,7 +560,7 @@ def run_experiment(
         for label, policy, dense_on in conditions:
             full_label = f"{config_name}/{label}" if decomposition else config_name
             cfg = build_pipeline_config(
-                policy=policy, seed=seed, **cfg_params
+                policy=policy, seed=seed, budget_ms=budget_ms, **cfg_params
             )
             summary, frame_logs = run_headroom_trajectory(
                 config_name=full_label,
@@ -643,6 +649,8 @@ def main():
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--n_frames", type=int, default=None,
                         help="Override number of frames (default: stage-specific)")
+    parser.add_argument("--budget_ms", type=float, default=BUDGET_MS,
+                        help="GPU optimization budget in ms (default: 15.0)")
     parser.add_argument("--output_dir", type=str, default=None)
     args = parser.parse_args()
 
@@ -685,18 +693,27 @@ def main():
     )
     print(f">> Loaded {len(frames)} frames successfully.")
 
-    # Save manifest
-    manifest = {
-        "timestamp": datetime.now().isoformat(),
-        "protocol_version": "2.0.0-headroom",
-        "experiment": "Phase 12-R Reconstruction Headroom Audit",
-        "scene": args.scene,
-        "seed": args.seed,
-        "device": args.device,
-        "stage": args.stage,
-        "n_frames_loaded": len(frames),
-        "resolution": f"{W}x{H}",
-    }
+    # Save comprehensive provenance manifest
+    manifest = create_provenance_manifest(
+        config=str(PROTOCOL_FILE) if PROTOCOL_FILE.exists() else None,
+        dataset_name=args.scene,
+        renderer_backend=os.environ.get("ADAPTIVE_3DGS_RENDERER", "gsplat" if args.device == "cuda" else "reference"),
+        init_stride=2,
+        scale_pixel_multiplier=1.5,
+        initial_opacity=0.8,
+        n_micro_steps=5,
+        psnr_mask="valid_depth",
+        extra_metadata={
+            "protocol_version": "2.0.0-headroom",
+            "experiment": "Phase 12-R Reconstruction Headroom Audit",
+            "scene": args.scene,
+            "seed": args.seed,
+            "device": args.device,
+            "stage": args.stage,
+            "n_frames_loaded": len(frames),
+            "resolution": f"{W}x{H}",
+        }
+    )
     with open(out_dir / "manifest.json", "w") as f:
         json.dump(manifest, f, indent=2)
 
@@ -777,6 +794,7 @@ def main():
             intrinsics=intrinsics,
             device=args.device,
             output_dir=out_dir,
+            budget_ms=args.budget_ms,
         )
 
     print("\n" + "=" * 70)

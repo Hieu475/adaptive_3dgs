@@ -26,16 +26,80 @@ import time
 
 class OptimizationPolicy(str, Enum):
     """Optimization selection policies for research benchmarking."""
-    FULL = "full"                         # Policy 0: Optimize 100% of Gaussians (unconstrained upper bound)
-    RANDOM = "random"                     # Policy 1: Random selection budget-scaled
-    ERROR_ONLY = "error_only"             # Policy: Optimize top-K ranked strictly by raw photometric/depth error
-    ERROR_INFLUENCE = "error_influence"   # Policy: Strong non-learning baseline (Error × Contribution Mass)
-    BINARY = "binary"                     # Policy 2: Binary stable/unstable (RTG-SLAM threshold)
-    TOP_K = "top_k"                       # Policy 3: Continuous importance rank top-K / ratio r
-    BUDGET_AWARE = "budget_aware"         # Policy 4: Importance/Cost knapsack optimization
-    OURS = "ours"                         # Alias for BUDGET_AWARE
-    LEARNED_UTILITY = "learned_utility"   # Policy 5: Two-Head Learned Marginal Utility Knapsack
-    ORACLE = "oracle"                     # Policy 6: Ground truth marginal utility upper bound
+    NO_OP = "no_op"                                         # Policy: 0% optimized (tracking/rendering baseline)
+    FULL = "full"                                           # Policy 0: Optimize 100% of Gaussians (unconstrained upper bound)
+    RANDOM = "random"                                       # Policy 1: Random selection budget-scaled
+    ERROR_ONLY = "error_only"                               # Policy: Optimize top-K ranked strictly by raw photometric/depth error
+    ERROR_INFLUENCE = "error_influence"                     # Policy: Instantaneous Error × Contribution Mass baseline
+    ERROR_INFLUENCE_TEMPORAL = "error_influence_temporal"   # Policy: Temporal filtered Error × Contribution Mass baseline
+    BINARY = "binary"                                       # Policy 2: Binary stable/unstable (RTG-SLAM threshold)
+    TOP_K = "top_k"                                         # Policy 3: Continuous importance rank top-K / ratio r
+    BUDGET_AWARE = "budget_aware"                           # Policy 4: Importance/Cost knapsack optimization
+    OURS = "ours"                                           # Alias for BUDGET_AWARE
+    LEARNED_UTILITY = "learned_utility"                     # Policy 5: Two-Head Learned Marginal Utility Knapsack
+    ORACLE = "oracle"                                       # Policy 6: Ground truth marginal utility upper bound
+
+
+def estimate_gaussian_cost_components(
+    screen_areas: Optional[torch.Tensor] = None,
+    projected_areas: Optional[torch.Tensor] = None,
+    n_gaussians: Optional[int] = None,
+    base_cost_us: float = 0.5,
+    area_cost_factor: float = 0.002,
+    sh_degree: int = 0,
+    cost_coeffs: Optional[Tuple[float, float, float, float]] = None,
+    backend: str = "gsplat",
+    cost_backward_per_step_us: float = 0.35,
+    cost_optimizer_per_step_us: float = 0.15,
+    device: Optional[torch.device] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decompose compute cost into decoupled base and incremental step components.
+
+    Exact Formulation:
+        C_i(K) = 0                                if K == 0
+        C_i(K) = C_i_base + K * C_i_step          if K >= 1
+
+    where:
+        C_i_base = C_overhead + C_render(backend, A_i, SH)
+        C_i_step = C_backward + C_optimizer
+
+    Returns:
+        (base_costs, step_costs): tuple of (N,) tensors in microseconds
+    """
+    backend_mult = 1.0
+    if backend == "reference":
+        backend_mult = 5.0
+    elif backend == "custom_cuda":
+        backend_mult = 1.0
+
+    step_unit = cost_backward_per_step_us + cost_optimizer_per_step_us
+
+    if cost_coeffs is not None and (projected_areas is not None or screen_areas is not None):
+        b0, b1, b2, b3 = cost_coeffs
+        ref = projected_areas if projected_areas is not None else screen_areas
+        dev = ref.device
+        N = ref.shape[0]
+        area = projected_areas if projected_areas is not None else torch.zeros(N, device=dev)
+        inf = screen_areas if screen_areas is not None else torch.zeros(N, device=dev)
+        sh_val = float(sh_degree)
+        base = torch.clamp((b0 * backend_mult + b1 * area + b2 * inf + b3 * sh_val), min=0.1)
+        step = torch.full((N,), step_unit, device=dev)
+        return base, step
+
+    if screen_areas is not None:
+        dev = screen_areas.device
+        N = screen_areas.shape[0]
+        sh_multiplier = 1.0 + 0.1 * sh_degree
+        base = (base_cost_us * backend_mult + area_cost_factor * screen_areas) * sh_multiplier
+        step = torch.full((N,), step_unit, device=dev)
+        return base, step
+
+    if n_gaussians is None:
+        raise ValueError("Either screen_areas or n_gaussians must be provided")
+    dev = device or torch.device('cpu')
+    base = torch.full((n_gaussians,), base_cost_us * backend_mult, device=dev)
+    step = torch.full((n_gaussians,), step_unit, device=dev)
+    return base, step
 
 
 def estimate_gaussian_costs(
@@ -46,44 +110,29 @@ def estimate_gaussian_costs(
     area_cost_factor: float = 0.002,
     sh_degree: int = 0,
     cost_coeffs: Optional[Tuple[float, float, float, float]] = None,
+    n_micro_steps: Optional[int] = None,
+    backend: str = "gsplat",
+    cost_backward_per_step_us: float = 0.35,
+    cost_optimizer_per_step_us: float = 0.15,
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
-    """Cost model: C_i = β₀ + β₁·Area_i + β₂·Influence_i + β₃·SH_degree.
-    
-    Calibrated against measured isolated optimization trials from oracle dataset.
-    
-    Args:
-        screen_areas: (N,) contribution mass or screen areas
-        projected_areas: (N,) true geometric projected screen area in px²
-        n_gaussians: fallback number of Gaussians
-        base_cost_us: base gradient cost per Gaussian in microseconds (β₀)
-        area_cost_factor: footprint scaling factor (β₁)
-        sh_degree: spherical harmonics degree
-        cost_coeffs: optional calibrated (beta_0, beta_1, beta_2, beta_3) tuple
-        device: torch device
-        
-    Returns:
-        costs: (N,) estimated microsecond compute costs
-    """
-    if cost_coeffs is not None and (projected_areas is not None or screen_areas is not None):
-        b0, b1, b2, b3 = cost_coeffs
-        ref = projected_areas if projected_areas is not None else screen_areas
-        dev = ref.device
-        N = ref.shape[0]
-        area = projected_areas if projected_areas is not None else torch.zeros(N, device=dev)
-        inf = screen_areas if screen_areas is not None else torch.zeros(N, device=dev)
-        sh_val = float(sh_degree)
-        costs = b0 + b1 * area + b2 * inf + b3 * sh_val
-        return torch.clamp(costs, min=0.1)
-        
-    if screen_areas is not None:
-        device = screen_areas.device
-        sh_multiplier = 1.0 + 0.1 * sh_degree
-        return (base_cost_us + area_cost_factor * screen_areas) * sh_multiplier
-    
-    if n_gaussians is None:
-        raise ValueError("Either screen_areas or n_gaussians must be provided")
-    return torch.full((n_gaussians,), base_cost_us, device=device or torch.device('cpu'))
+    """Cost model: C_i = C_base_i + K * C_step_i."""
+    base_costs, step_costs = estimate_gaussian_cost_components(
+        screen_areas=screen_areas,
+        projected_areas=projected_areas,
+        n_gaussians=n_gaussians,
+        base_cost_us=base_cost_us,
+        area_cost_factor=area_cost_factor,
+        sh_degree=sh_degree,
+        cost_coeffs=cost_coeffs,
+        backend=backend,
+        cost_backward_per_step_us=cost_backward_per_step_us,
+        cost_optimizer_per_step_us=cost_optimizer_per_step_us,
+        device=device,
+    )
+    if n_micro_steps is not None:
+        return base_costs + float(n_micro_steps) * step_costs
+    return base_costs
 
 
 class BudgetScheduler:
@@ -128,6 +177,7 @@ class BudgetScheduler:
         }
         self.cost_per_gaussian_us = cost_per_gaussian_us
         self.cost_densify_us = cost_densify_us
+        self.cache_refresh_cost_us = 800.0  # Estimated cost (us) to refresh frozen background cache
         
         # Adaptive threshold state
         self._depth_error_stats = RunningStats()
@@ -228,6 +278,7 @@ class BudgetScheduler:
         cost_estimates: Optional[torch.Tensor] = None,
         error_scores: Optional[torch.Tensor] = None,
         error_influence_scores: Optional[torch.Tensor] = None,
+        error_influence_temporal_scores: Optional[torch.Tensor] = None,
         ratio: Optional[float] = None,
         top_k: Optional[int] = None,
         frame_idx: int = 0,
@@ -238,6 +289,10 @@ class BudgetScheduler:
         budget_override_us: Optional[float] = None,
         reject_negative: bool = True,
         seed: int = 42,
+        update_counts: Optional[torch.Tensor] = None,
+        visibility_mask: Optional[torch.Tensor] = None,
+        warmup_steps: int = 3,
+        warmup_budget_ratio: float = 0.0,
     ) -> torch.Tensor:
         """Select Gaussians for optimization according to specified policy.
         
@@ -246,7 +301,8 @@ class BudgetScheduler:
               sum_{i in S_B} C_i <= B
           Random: random ordering -> budget packing
           Error: error ordering -> budget packing
-          Error x Influence: (error * influence) ordering -> budget packing
+          Error x Influence: instantaneous (error * influence) ordering -> budget packing
+          Error x Influence Temporal: temporal (error * influence) ordering -> budget packing
           Heuristic: value density (importance / cost) -> budget packing
           Learned Utility: predicted U_hat ordering -> reject U_hat <= 0 -> safety-aware budget packing
           Oracle: oracle U* ordering -> reject U* <= 0 -> budget packing
@@ -269,6 +325,9 @@ class BudgetScheduler:
         cost_estimates_provided = cost_estimates is not None
         if cost_estimates is None:
             cost_estimates = torch.full((N,), self.cost_per_gaussian_us, device=device)
+
+        if policy_str in ("no_op", OptimizationPolicy.NO_OP.value):
+            return torch.zeros(N, dtype=torch.bool, device=device)
 
         if policy_str in ("full", OptimizationPolicy.FULL.value):
             return torch.ones(N, dtype=torch.bool, device=device)
@@ -339,6 +398,14 @@ class BudgetScheduler:
             )
             return _pack_by_scores(score_tensor, cost_estimates, budget_us, max_k=top_k)
 
+        elif policy_str in ("error_influence_temporal", OptimizationPolicy.ERROR_INFLUENCE_TEMPORAL.value):
+            score_tensor = error_influence_temporal_scores if error_influence_temporal_scores is not None else (
+                error_influence_scores if error_influence_scores is not None else (
+                    (error_scores if error_scores is not None else importance_scores) * importance_scores
+                )
+            )
+            return _pack_by_scores(score_tensor, cost_estimates, budget_us, max_k=top_k)
+
         elif policy_str in ("binary", OptimizationPolicy.BINARY.value):
             mask = torch.zeros(N, dtype=torch.bool, device=device)
             if confidence is not None:
@@ -373,11 +440,73 @@ class BudgetScheduler:
             return _pack_by_scores(importance_scores, cost_estimates, budget_us, max_k=top_k)
 
         elif policy_str in ("budget_aware", "ours", "heuristic", OptimizationPolicy.BUDGET_AWARE.value, OptimizationPolicy.OURS.value):
-            # Knapsack heuristic value density: importance / cost
-            density = importance_scores / (cost_estimates + 1e-6)
-            return _pack_by_scores(density, cost_estimates, budget_us, max_k=top_k)
+            if utility_scores is not None and policy_str in ("ours", OptimizationPolicy.OURS.value):
+                # Learned utility density: predicted utility \hat{U} = \hat{\Delta Q} / \hat{C}
+                if utility_scores.shape[0] < N:
+                    u = torch.cat([utility_scores, torch.zeros(N - utility_scores.shape[0], device=device)])
+                else:
+                    u = utility_scores[:N]
+                if (u <= 0).all():
+                    density = u - u.min() + 1e-4
+                else:
+                    density = torch.clamp(u, min=0.0) if reject_negative else u
+            else:
+                # Knapsack heuristic value density: (Temporal Error × Influence Mass) / cost
+                base_score = error_influence_temporal_scores if error_influence_temporal_scores is not None else (
+                    error_influence_scores if error_influence_scores is not None else importance_scores
+                )
+                density = base_score / (cost_estimates + 1e-6)
 
-        elif policy_str in ("learned_utility", OptimizationPolicy.LEARNED_UTILITY.value) or (policy_str in ("budget_aware", "ours") and utility_scores is not None):
+            use_warmup = (
+                update_counts is not None and
+                warmup_budget_ratio > 0.0 and
+                warmup_steps > 0 and
+                (update_counts[:N] < warmup_steps).any()
+            )
+            if not use_warmup:
+                return _pack_by_scores(density, cost_estimates, budget_us, max_k=top_k)
+
+            # Two-tier warmup knapsack: guarantee newly spawned primitives get optimized
+            vis = visibility_mask[:N] if visibility_mask is not None else torch.ones(N, dtype=torch.bool, device=device)
+            uc = update_counts[:N]
+            warmup_mask = (uc < warmup_steps) & vis
+            warmup_idx = torch.where(warmup_mask)[0]
+
+            if len(warmup_idx) == 0:
+                return _pack_by_scores(density, cost_estimates, budget_us, max_k=top_k)
+
+            warmup_budget = budget_us * warmup_budget_ratio
+            w_uc = uc[warmup_idx]
+            w_density = density[warmup_idx]
+            # Prioritize candidates closest to graduating (w_uc == 2 first, then 1, then 0) to prevent backlog, breaking ties with density
+            w_score = w_uc.float() * 1e4 + w_density
+            w_order = warmup_idx[torch.argsort(w_score, descending=True)]
+            w_cum_cost = torch.cumsum(cost_estimates[w_order], dim=0)
+            w_selected_local = w_cum_cost <= warmup_budget + 1e-7
+            selected_warmup = w_order[w_selected_local]
+            # Mature candidates packing with decoupled remaining budget without CPU sync
+            rem_budget = budget_us * (1.0 - warmup_budget_ratio)
+            mask = torch.zeros(N, dtype=torch.bool, device=device)
+            mask[selected_warmup] = True
+
+            # Open-market candidates (not yet selected) - strictly visible
+            mature_idx = torch.where(~mask & vis & (density > 0))[0]
+            if len(mature_idx) == 0 and rem_budget > 0:
+                mature_idx = torch.where(~mask & vis)[0]
+            if len(mature_idx) > 0 and rem_budget > 0:
+                m_density = density[mature_idx]
+                m_costs = cost_estimates[mature_idx]
+                m_order = torch.argsort(m_density, descending=True)
+                m_cum_cost = torch.cumsum(m_costs[m_order], dim=0)
+                m_selected = m_order[m_cum_cost <= rem_budget + 1e-7]
+                if top_k is not None:
+                    rem_k = max(0, top_k - len(selected_warmup))
+                    m_selected = m_selected[:rem_k]
+                mask[mature_idx[m_selected]] = True
+
+            return mask
+
+        elif policy_str in ("learned_utility", OptimizationPolicy.LEARNED_UTILITY.value):
             if utility_scores is not None:
                 if utility_scores.shape[0] < N:
                     eff = torch.cat([utility_scores, torch.zeros(N - utility_scores.shape[0], device=device)])
@@ -409,40 +538,207 @@ class BudgetScheduler:
 
         else:
             raise ValueError(f"Unknown optimization policy: {policy}")
+
+    def allocate_adaptive_micro_steps(
+        self,
+        importance_scores: torch.Tensor,
+        base_costs: torch.Tensor,
+        step_costs: Optional[Union[torch.Tensor, float]] = None,
+        budget_override_us: Optional[float] = None,
+        max_k: int = 3,
+        update_counts: Optional[torch.Tensor] = None,
+        visibility_mask: Optional[torch.Tensor] = None,
+        warmup_steps: int = 3,
+        warmup_budget_ratio: float = 0.20,
+        warmup_k: int = 2,
+        cache_refresh_cost_us: Optional[float] = None,
+    ) -> torch.Tensor:
+        """Solve Generalized Multi-Choice Knapsack for adaptive micro-steps K_i.
+        
+        Exact Linear Formulation:
+            C_i(K) = 0                                if K == 0
+            C_i(K) = base_costs[i] + K * step_costs[i] if K >= 1
+            
+        Subject to:
+            sum_i (base_costs[i] + K_i * step_costs[i]) * 1[K_i > 0] <= Budget
+        
+        When update_counts is provided (Age-Aware Guaranteed Warm-up):
+            Newly spawned Gaussians (update_count < warmup_steps) receive a dedicated
+            slice of compute (up to warmup_budget_ratio * Budget) with guaranteed
+            warmup_k micro-steps before mature primitives compete for remaining budget.
+        
+        Args:
+            importance_scores: (N,) ranking score (e.g. value density or utility)
+            base_costs: (N,) base overhead and rendering cost per Gaussian (K=0 -> 0 cost)
+            step_costs: (N,) or float incremental cost per micro-step
+            budget_override_us: optional budget override in microseconds
+            max_k: maximum micro-steps for top candidates (e.g. 3 or 5)
+            update_counts: optional (N,) tensor of prior update counts per Gaussian
+            visibility_mask: optional (N,) boolean tensor of visible Gaussians
+            warmup_steps: minimum updates before graduating to open knapsack market
+            warmup_budget_ratio: fraction of budget reserved for warm-up candidates
+            warmup_k: guaranteed micro-steps for warm-up candidates
+            
+        Returns:
+            k_steps: (N,) int64 tensor containing micro-step count for each Gaussian
+        """
+        N = importance_scores.shape[0]
+        device = importance_scores.device
+        if N == 0:
+            return torch.zeros(0, dtype=torch.long, device=device)
+            
+        if budget_override_us is not None:
+            budget_us = float(budget_override_us)
+        else:
+            budget_us = float(self.gpu_budget_ms * 1000.0 * self.budget_allocation['optimize'] * self.budget_scale_factor)
+
+        k_steps = torch.zeros(N, dtype=torch.long, device=device)
+        step_c = step_costs if isinstance(step_costs, torch.Tensor) else float(step_costs if step_costs is not None else 0.50)
+
+        # Check for warm-up candidates
+        use_warmup = (
+            update_counts is not None and 
+            warmup_budget_ratio > 0.0 and 
+            warmup_steps > 0 and 
+            (update_counts[:N] < warmup_steps).any()
+        )
+
+        spent_budget = 0.0
+
+        if use_warmup:
+            uc = update_counts[:N]
+            vis = visibility_mask[:N] if visibility_mask is not None else torch.ones(N, dtype=torch.bool, device=device)
+            warmup_candidates = torch.where((uc < warmup_steps) & vis)[0]
+            
+            if len(warmup_candidates) > 0:
+                warmup_budget = budget_us * warmup_budget_ratio
+                w_uc = uc[warmup_candidates]
+                w_imp = importance_scores[warmup_candidates]
+                # Prioritize candidates closest to graduating (w_uc == 2 first, then 1, then 0) to prevent backlog, breaking ties with importance
+                w_score = w_uc.float() * 1e4 + w_imp
+                w_order = warmup_candidates[torch.argsort(w_score, descending=True)]
+                
+                target_w_k = min(warmup_k, max_k)
+                w_base = base_costs[w_order]
+                w_step = step_c[w_order] if isinstance(step_c, torch.Tensor) else step_c
+                w_costs = w_base + float(target_w_k) * w_step
+                
+                cum_w_costs = torch.cumsum(w_costs, dim=0)
+                within_w_budget = cum_w_costs <= warmup_budget + 1e-7
+                selected_w = w_order[within_w_budget]
+                
+                k_steps[selected_w] = target_w_k
+                rem_budget = budget_us * (1.0 - warmup_budget_ratio)
+            else:
+                rem_budget = budget_us
+        else:
+            rem_budget = budget_us
+
+        if rem_budget <= 0:
+            return k_steps
+
+        # Candidates not yet allocated
+        has_pos = (importance_scores > 0).any()
+        score_filter = (importance_scores > 0) if has_pos else torch.ones(N, dtype=torch.bool, device=device)
+        unallocated_mask = (k_steps == 0) & score_filter
+        if visibility_mask is not None:
+            unallocated_mask = unallocated_mask & visibility_mask[:N]
+            
+        unallocated_indices = torch.where(unallocated_mask)[0]
+        n_eligible = len(unallocated_indices)
+        if n_eligible == 0:
+            return k_steps
+
+        # Sort remaining candidates by importance_scores
+        sub_imp = importance_scores[unallocated_indices]
+        order_local = torch.argsort(sub_imp, descending=True)
+        ordered_indices = unallocated_indices[order_local]
+
+        # Account for progressive background cache refresh overhead across micro-step levels
+        if cache_refresh_cost_us is not None and cache_refresh_cost_us > 0.0:
+            cr_cost = float(cache_refresh_cost_us)
+            n_transitions = min(3, max(0, max_k - 1))
+            cache_overhead_us = min(0.25 * rem_budget, float(n_transitions) * cr_cost)
+            budget_for_candidates = max(0.0, rem_budget - cache_overhead_us)
+        else:
+            budget_for_candidates = rem_budget
+
+        item_base = base_costs[ordered_indices]
+        item_step = step_c[ordered_indices] if isinstance(step_c, torch.Tensor) else step_c
+
+        # Capacity-Aware Pyramid Allocation:
+        # Binary search for maximal M candidates that fit under budget with exact pyramid distribution:
+        # Top 10% -> K=5, Next 15% -> K=3, Next 30% -> K=2, Remaining 45% -> K=1 (Mean K = 2.00)
+        low = 1
+        high = n_eligible
+        best_M = 0
+        best_target_k = None
+
+        while low <= high:
+            mid = (low + high) // 2
+            t_k = torch.ones(mid, dtype=torch.long, device=device)
+            c2 = max(1, int(0.55 * mid))
+            c3 = max(1, int(0.25 * mid))
+            c5 = max(1, int(0.10 * mid))
+            t_k[:c2] = min(2, max_k)
+            t_k[:c3] = min(3, max_k)
+            t_k[:c5] = max_k
+
+            mid_step = item_step[:mid] if isinstance(item_step, torch.Tensor) else item_step
+            mid_costs = float((item_base[:mid] + t_k.float() * mid_step).sum().item())
+            if mid_costs <= budget_for_candidates + 1e-7:
+                best_M = mid
+                best_target_k = t_k
+                low = mid + 1
+            else:
+                high = mid - 1
+
+        if best_M > 0 and best_target_k is not None:
+            k_steps[ordered_indices[:best_M]] = best_target_k
+        return k_steps
     
-    def compute_max_new_gaussians(self, n_error_pixels: Optional[int] = None) -> int:
+    def compute_max_new_gaussians(
+        self,
+        n_error_pixels: Optional[int] = None,
+        current_coverage: Optional[float] = None,
+        n_warmup: Optional[int] = None,
+        max_warmup_queue: int = 500,
+    ) -> int:
         """Compute maximum number of new Gaussians allowed this frame.
-
-        Previously this was the *only* signal used to cap densification, and
-        was further overridden by a small fixed constant
-        (`densification.max_new_per_frame`, e.g. 80) in the calling code —
-        meaning the map's growth was bottlenecked by an arbitrary constant
-        almost every frame, regardless of how much unmodeled geometry was
-        actually visible. That constant cap is the dominant reason the online
-        maps stayed at only ~4-5k Gaussians for an entire room (20-200x
-        sparser than published SLAM-3DGS systems), which in turn is why
-        Full-Optimization barely beat No-Op (near-zero headroom).
-
-        This now additionally accepts the actual current *demand* — the
-        number of pixels flagged as needing new geometry this frame
-        (`error_masks['combined_mask'].sum()`) — and returns
-        min(compute-budget-derived cap, demand). Early frames with lots of
-        unobserved geometry get to add many Gaussians in one shot (bounded
-        only by the compute-time budget for densification); once the map
-        has converged and few pixels are flagged, growth naturally tapers to
-        near zero without needing a hand-tuned constant.
 
         Args:
             n_error_pixels: number of pixels currently flagged for
                 densification this frame (e.g. `combined_mask.sum()`). If
                 None, falls back to the pure compute-budget-derived cap
                 (legacy behavior).
+            current_coverage: current frame's scene coverage fraction [0, 1].
+                If coverage >= 0.90: throttles densification by 80% (factor 0.20)
+                to transition from scene exploration to map refinement.
+                If coverage <= 0.80: maintains full exploration budget cap.
+                Between 0.80 and 0.90: linearly ramps down.
+            n_warmup: current number of Gaussians in the warm-up backlog (update_count < warmup_steps).
+                If n_warmup > max_warmup_queue: throttles densification to prevent queue overflow.
+            max_warmup_queue: maximum allowable warm-up queue length before backpressure throttling.
 
         Returns:
             max_new: maximum number of new Gaussians to create this frame
         """
         budget_us = self.gpu_budget_ms * 1000 * self.budget_allocation['densify']
         budget_cap = max(1, int(budget_us / self.cost_densify_us))
+
+        if current_coverage is not None:
+            if current_coverage >= 0.90:
+                throttle_factor = 0.20
+            elif current_coverage <= 0.80:
+                throttle_factor = 1.0
+            else:
+                throttle_factor = 1.0 - 0.80 * ((current_coverage - 0.80) / 0.10)
+            budget_cap = max(1, int(budget_cap * throttle_factor))
+
+        if n_warmup is not None and n_warmup > max_warmup_queue:
+            backlog_factor = max(0.10, float(max_warmup_queue) / float(n_warmup))
+            budget_cap = max(10, int(budget_cap * backlog_factor))
+
         if n_error_pixels is None:
             return budget_cap
         return max(1, min(budget_cap, int(n_error_pixels)))
@@ -521,17 +817,22 @@ class BudgetScheduler:
         actual_frame_ms: float,
         actual_opt_ms: Optional[float] = None,
         n_optimized: Optional[int] = None,
+        actual_cache_ms: Optional[float] = None,
+        n_cache_rebuilds: Optional[int] = None,
     ):
         """Closed-loop feedback controller: adapt cost model and budget allocations.
         
         Controls budget compliance by dynamically tuning:
         1. Effective cost per Gaussian (α · Cost_est)
         2. Task budget shares (optimize vs densify vs memory)
+        3. Background cache refresh cost per transition
         
         Args:
             actual_frame_ms: total measured frame time in ms
             actual_opt_ms: measured optimization time in ms
             n_optimized: number of Gaussians optimized this frame
+            actual_cache_ms: measured background cache rebuild time in ms
+            n_cache_rebuilds: number of background cache rebuilds this frame
         """
         self._actual_times.append(actual_frame_ms)
         if len(self._actual_times) > 50:
@@ -546,6 +847,12 @@ class BudgetScheduler:
             if len(self._violation_history) > 50:
                 self._violation_history = self._violation_history[-50:]
         
+        # Update empirical cache refresh cost if cache timing provided
+        if actual_cache_ms is not None and n_cache_rebuilds is not None and n_cache_rebuilds > 0:
+            empirical_cache_us = (actual_cache_ms * 1000.0) / n_cache_rebuilds
+            self.cache_refresh_cost_us = 0.8 * self.cache_refresh_cost_us + 0.2 * empirical_cache_us
+            self.cache_refresh_cost_us = max(10.0, min(self.cache_refresh_cost_us, 5000.0))
+
         # Update empirical per-Gaussian optimization cost if opt timing provided
         if actual_opt_ms is not None and n_optimized is not None and n_optimized > 0:
             empirical_cost_us = (actual_opt_ms * 1000.0) / n_optimized

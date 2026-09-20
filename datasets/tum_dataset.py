@@ -50,6 +50,8 @@ class TUMDataset(BaseDataset):
             self.cx, self.cy = self.DEFAULT_CX, self.DEFAULT_CY
         
         self.associations: List[Tuple[str, str]] = []
+        self.timestamps: List[float] = []
+        self.association_diffs: List[float] = []
         self.poses: List[torch.Tensor] = []
         
         self._load_dataset()
@@ -73,22 +75,52 @@ class TUMDataset(BaseDataset):
     
     def _load_associations(self, assoc_file: Path):
         """Load pre-computed associations."""
+        raw_assoc = []
+        raw_times = []
+        raw_diffs = []
         with open(assoc_file) as f:
             for line in f:
                 if line.startswith('#'):
                     continue
                 parts = line.strip().split()
                 if len(parts) >= 4:
-                    rgb_file = parts[1]
-                    depth_file = parts[3]
-                    self.associations.append((rgb_file, depth_file))
+                    t_rgb = float(parts[0])
+                    t_d = float(parts[2])
+                    raw_times.append(t_rgb)
+                    raw_assoc.append((parts[1], parts[3]))
+                    raw_diffs.append(abs(t_rgb - t_d))
         
-        self.associations = self.associations[::self.stride]
+        # Strict per-pair validation: every pair must satisfy |t_rgb - t_d| <= 50ms (0.05s)
+        if raw_diffs and (max(raw_diffs) > 0.05):
+            self._auto_associate(max_tolerance_sec=0.05)
+            return
+
+        self.associations = raw_assoc[::self.stride]
+        self.timestamps = raw_times[::self.stride]
+        self.association_diffs = raw_diffs[::self.stride]
         if self.max_frames:
             self.associations = self.associations[:self.max_frames]
+            self.timestamps = self.timestamps[:self.max_frames]
+            self.association_diffs = self.association_diffs[:self.max_frames]
+
+    def get_association_statistics(self) -> Dict[str, float]:
+        """Return comprehensive synchronization quality metrics across pairs."""
+        if not self.association_diffs:
+            return {
+                'mean_ms': 0.0, 'median_ms': 0.0, 'p95_ms': 0.0,
+                'max_ms': 0.0, 'fraction_above_50ms': 0.0
+            }
+        diffs_ms = np.array(self.association_diffs) * 1000.0
+        return {
+            'mean_ms': round(float(np.mean(diffs_ms)), 2),
+            'median_ms': round(float(np.median(diffs_ms)), 2),
+            'p95_ms': round(float(np.percentile(diffs_ms, 95)), 2),
+            'max_ms': round(float(np.max(diffs_ms)), 2),
+            'fraction_above_50ms': round(float((diffs_ms > 50.0).mean()), 4),
+        }
     
-    def _auto_associate(self):
-        """Auto-associate RGB and depth by timestamp proximity."""
+    def _auto_associate(self, max_tolerance_sec: float = 0.05):
+        """Auto-associate RGB and depth by timestamp proximity: t_rgb -> argmin |t_rgb - t_d|."""
         rgb_dir = self.data_path / 'rgb'
         depth_dir = self.data_path / 'depth'
         
@@ -98,17 +130,62 @@ class TUMDataset(BaseDataset):
         rgb_files = sorted(rgb_dir.glob('*.png'))
         depth_files = sorted(depth_dir.glob('*.png'))
         
-        # Simple pairing by index
-        for i, (rf, df) in enumerate(zip(rgb_files, depth_files)):
-            self.associations.append((str(rf.relative_to(self.data_path)), 
-                                     str(df.relative_to(self.data_path))))
-        
-        self.associations = self.associations[::self.stride]
+        # Try parsing float timestamps from filenames (standard TUM format: <timestamp>.png)
+        rgb_items = []
+        for rf in rgb_files:
+            try:
+                rgb_items.append((float(rf.stem), rf))
+            except ValueError:
+                pass
+
+        depth_items = []
+        for df in depth_files:
+            try:
+                depth_items.append((float(df.stem), df))
+            except ValueError:
+                pass
+
+        if rgb_items and depth_items:
+            depth_times = np.array([t for t, _ in depth_items])
+            raw_assoc = []
+            raw_times = []
+            raw_diffs = []
+            for t_rgb, rf in rgb_items:
+                closest_d_idx = int(np.argmin(np.abs(depth_times - t_rgb)))
+                diff = float(abs(depth_times[closest_d_idx] - t_rgb))
+                if diff <= max_tolerance_sec:
+                    df = depth_items[closest_d_idx][1]
+                    raw_times.append(t_rgb)
+                    raw_assoc.append((str(rf.relative_to(self.data_path)), 
+                                      str(df.relative_to(self.data_path))))
+                    raw_diffs.append(diff)
+            
+            self.associations = raw_assoc[::self.stride]
+            self.timestamps = raw_times[::self.stride]
+            self.association_diffs = raw_diffs[::self.stride]
+        else:
+            # Fallback for synthetic or non-timestamp named sequences: pair by index
+            raw_assoc = []
+            raw_times = []
+            raw_diffs = []
+            for i, (rf, df) in enumerate(zip(rgb_files, depth_files)):
+                raw_times.append(float(i))
+                raw_assoc.append((str(rf.relative_to(self.data_path)), 
+                                  str(df.relative_to(self.data_path))))
+                raw_diffs.append(0.0)
+            
+            self.associations = raw_assoc[::self.stride]
+            self.timestamps = raw_times[::self.stride]
+            self.association_diffs = raw_diffs[::self.stride]
+
         if self.max_frames:
             self.associations = self.associations[:self.max_frames]
+            self.timestamps = self.timestamps[:self.max_frames]
+            self.association_diffs = self.association_diffs[:self.max_frames]
     
     def _load_groundtruth(self, gt_file: Path):
-        """Load ground truth poses (tx ty tz qx qy qz qw format)."""
+        """Load ground truth poses synchronized by nearest timestamp."""
+        gt_times = []
         gt_data = []
         with open(gt_file) as f:
             for line in f:
@@ -116,12 +193,19 @@ class TUMDataset(BaseDataset):
                     continue
                 parts = [float(x) for x in line.strip().split()]
                 if len(parts) >= 8:
-                    gt_data.append(parts)
+                    gt_times.append(parts[0])
+                    gt_data.append(parts[1:])
         
-        # Convert to 4x4 matrices
-        for data in gt_data[::self.stride][:len(self.associations)]:
-            tx, ty, tz = data[1], data[2], data[3]
-            qx, qy, qz, qw = data[4], data[5], data[6], data[7]
+        if not gt_data:
+            self.poses = [torch.eye(4) for _ in range(len(self.associations))]
+            return
+
+        gt_times = np.array(gt_times)
+        for t_frame in self.timestamps:
+            closest_idx = int(np.argmin(np.abs(gt_times - t_frame)))
+            data = gt_data[closest_idx]
+            tx, ty, tz = data[0], data[1], data[2]
+            qx, qy, qz, qw = data[3], data[4], data[5], data[6]
             
             # Quaternion to rotation matrix
             R = self._quat_to_rot(qw, qx, qy, qz)
