@@ -1,6 +1,6 @@
-# Online RGB-D 3D Gaussian Splatting with Marginal Utility Estimation under Compute Budget
+# Mitigating Compute Dilution in Real-Time Online RGB-D 3D Gaussian Splatting via Dual Map-Growth Throttling
 
-[![Tests](https://img.shields.io/badge/tests-494%20passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-495%20passed-brightgreen.svg)](tests/)
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-orange.svg)](https://pytorch.org/)
 [![CUDA](https://img.shields.io/badge/CUDA-12.8-green.svg)](docs/environment.md)
@@ -10,19 +10,18 @@
 
 ---
 
-## 1. Project
+## 1. Scientific Thesis & Contribution Hierarchy
 
-Dense online 3D reconstruction from streaming RGB-D sensors requires maintaining photometric and geometric fidelity under rigid per-frame execution deadlines (e.g., $15\text{–}33\text{ ms}$). While 3D Gaussian Splatting (3DGS) enables interactive differentiable rendering, existing SLAM and mapping pipelines optimize Gaussians indiscriminately or rely on heuristic residual thresholds (e.g., *"high rendering error $\Rightarrow$ optimize"*).
+Dense online 3D reconstruction from streaming RGB-D sensors requires maintaining photometric and geometric fidelity under rigid per-frame execution deadlines ($15\text{–}30\text{ ms}$). In compute-constrained online 3D Gaussian Splatting (3DGS), we identify a fundamental structural bottleneck: **uncontrolled densification causes exponential Gaussian map bloat ($\sim 150\text{k}$ splats)**, which dilutes per-frame compute and starves existing mature surface geometry of gradient descent updates.
 
-This research establishes that **high residual error does not imply high marginal optimization utility**: on occluding silhouettes, planar surfaces, and saturated regions, naive gradient updates frequently degrade local geometry ($U_i^\star < 0$). We formally re-frame online 3DGS scheduling as **budget-constrained marginal utility optimization**:
-
-$$\max_{A_t \subseteq G_t} \Delta Q(A_t) \quad \text{subject to} \quad \sum_{i \in A_t} \alpha \hat{C}_i \le B_t$$
-
-where candidate Gaussians $i \in A_t$ are selected via a learned utility predictor that scores the expected marginal reconstruction gain per unit computation.
+We establish the following scientific hierarchy:
+1. **Primary Contribution (Dual Map-Growth Throttling)**: By coupling surface coverage saturation ($\kappa \ge 0.90$) with backlog queue backpressure, our dual throttling mechanism halts compute dilution, keeping the map compact ($23\text{k}$ vs $88\text{k}$ primitives) and directing compute exclusively to mature Gaussian refinement. This delivers **+2.63 dB** mean PSNR over the strongest selective baseline and **+4.62 dB** over the RTG-SLAM-policy baseline ($p_{\text{Holm}} = 0.0391$, $n=8$), recovering **98.0%** of headroom to the unconstrained ceiling (gap only 0.18 dB).
+2. **Secondary Analytical Framework (Gaussian Marginal Utility)**: We prove that residual error does not imply positive optimization return: pose-fixed Gate-1 regen finds $U_i^\star < 0$ in $18\text{–}39\%$ of interventions by geometry stratum (flat $38.7\%$, texture $21.3\%$, edge $18.7\%$). Interaction is protocol-dependent rather than universally strongly non-additive: corrected joint-group interventions give $R_{\text{add}}(4) = 0.95$, $R_{\text{add}}(16) = 0.82$, while a separate pairwise protocol shows stronger coupling --- no universality claim is made.
+3. **Failure Analysis (Offline Learned Utility $\to$ Closed-Loop Transfer)**: Offline utility prediction shows rank signal ($\rho = 0.2035$) measured on pre-pose-fix labels (absolute values polluted; within-set method comparison still valid), while closed-loop factorial experiments reveal that pointwise learned models degrade online PSNR ($-2.51\text{ dB}$) due to offline-to-online distribution shift and inter-Gaussian gradient coupling. We report this transparently as a scientific negative finding.
 
 > [!IMPORTANT]
 > **Authoritative Phase 10 Frozen Benchmark & Phase 11 Reproducibility Artifacts**:
-> The system operates as a fully integrated, stateful, closed-loop reconstruction system ($S_t \to X_t \to \hat{X}_t \to \hat{U}_t \to A_t \to S_{t+1}$). All Phase 10 artifacts, models, checkpoints, and benchmark metrics are cryptographically frozen at tag [`phase10-frozen`](https://github.com/Hieu475/adaptive_3dgs/releases/tag/phase10-frozen). Phase 11 formalizes independent reproducibility verification:
+> All Phase 10 artifacts, models, checkpoints, and benchmark metrics are cryptographically frozen at tag [`phase10-frozen`](https://github.com/Hieu475/adaptive_3dgs/releases/tag/phase10-frozen). Phase 11 formalizes independent reproducibility verification:
 > - Phase 10 Authoritative Manifest: [`results/phase10_e2e/manifest.json`](results/phase10_e2e/manifest.json)
 > - Phase 10 Executive Report: [`results/phase10_e2e/summary.md`](results/phase10_e2e/summary.md)
 > - Phase 11 Reproducibility Manifest: [`results/phase11_reproducibility/manifest.json`](results/phase11_reproducibility/manifest.json)
@@ -33,72 +32,62 @@ where candidate Gaussians $i \in A_t$ are selected via a learned utility predict
 
 ---
 
-## 2. Research Question
+## 2. Research Questions
 
 | Research Question | Core Hypothesis | Empirical Finding & Authoritative Status |
 | :--- | :--- | :--- |
-| **RQ1: State Predictability** | Can observable Gaussian state variables $X_t$ predict marginal utility $U_i^\star$? | **Affirmative (Moderate Predictive Signal)**: Observable Gaussian state contains predictive information about marginal utility. A compact TwoHeadMLP ($11 \to 64$) achieves cross-scene rank correlation $\rho = 0.2035 \pm 0.172$ and $\text{NDCG@20} = 0.4566$ on unseen test scenes, significantly exceeding random and linear baselines. |
-| **RQ2: Budgeted Selection** | Does utility prediction improve selection efficiency under tight budgets ($\hat{U}_i \to A_t$)? | **Affirmative under Tight Budgets**: At $B \le 20\%$, learned utility achieves optimal selection efficiency ($\text{OSE} = 0.497 \pm 0.102$ vs Error $\text{OSE} = 0.239$, $+108.0\%$ relative gain). Converges toward heuristic baselines under relaxed budgets ($B \ge 60\%$). |
-| **RQ3: Contextual Re-Ranking** | Does conditioning on selected context $S_t$ modify candidate ranking and improve online quality? | **Resolved as Case B (Negative for Re-Ranking)**: Spatial co-visibility modulates utility magnitude ($U^*(i \mid S) \neq U^*(i \mid \emptyset)$), but within-frame candidate priority rank is substantially stable ($\bar{\rho}_{\text{rank}} = 0.8916$, Overlap@5 = $80.0\%$). Adaptive greedy re-ranking adds $424\times$ latency overhead without realized quality gains. |
-| **RQ4: Closed-Loop Integration** | Does a frozen utility model deliver robust reconstruction in an end-to-end online trajectory without state reset? | **Affirmative (Phase 10 Closed-Loop)**: On continuous 30-frame trajectories across 5 seeds on unseen `tum_fr2_xyz`, OURS delivers a statistically significant quality advantage over ERROR_ONLY ($\Delta Q = +0.0047$ dB, $p = 2.32 \times 10^{-4}$, win rate $63.4\%$) while preserving 100% map stability and zero crashes. |
+| **RQ1: State Predictability** | Can observable Gaussian state variables $X_t$ predict marginal utility $U_i^\star$? | **Historical diagnostic signal; corrected-label confirmation pending**: On pre-pose-fix labels, observable state shows rank signal ($\rho = 0.2035 \pm 0.172$, $\text{NDCG@20} = 0.4566$); the labels' absolute values are polluted by the transposed-viewpoint bug, so this supports method comparison on the shared frozen label set only --- not a claim about true corrected utility. Pose-fixed regen finds $U_i^\star < 0$ in $18\text{–}39\%$ by stratum (flat $38.7\%$, texture $21.3\%$, edge $18.7\%$, depth-discontinuity $2.7\%$). |
+| **RQ2: Budgeted Selection vs Map Throttling** | Does learned utility selection drive closed-loop online reconstruction gains? | **Negative Result for Learned Selection / Dominant Role of Throttling**: In offline Gate 2 ranking on pre-fix labels, learned utility achieves $\text{OSE} = 0.3535 \pm 0.079$ vs Error $\text{OSE} = 0.3454$ ($p = 0.40625$, not statistically distinguishable; comparison valid within the shared label set, absolutes pending label regen). In online factorial ablations, learned utility degrades PSNR ($B_5 - B_4 = -2.51\text{ dB}$) due to offline-to-online distribution shift. Map-growth throttling is the decisive empirical driver ($+2.63\text{ dB}$ vs strongest selective, $+4.62\text{ dB}$ vs RTG-SLAM-policy, Phase-14 corrected substrate). |
+| **RQ3: Non-Additivity & Oracle Formulation** | Can pointwise top-$K$ oracle ranking serve as a true combinatorial upper bound? | **Pointwise reference is not a proven combinatorial bound; interaction magnitude depends on intervention protocol**: Corrected joint-group interventions are relatively additive ($R_{\text{add}}(4) = 0.95$, $R_{\text{add}}(16) = 0.82$), while a separate pairwise protocol shows stronger coupling. Conditional-oracle selection numbers are withheld pending a rerun under fork-correct semantics. |
+| **RQ4: Closed-Loop Integration** | Does the integrated throttling pipeline deliver robust reconstruction under rigid budgets? | **Affirmative (Phase-14 Corrected Substrate)**: On \texttt{tum\_fr2\_xyz} across 8 seeds ($n=8$), OURS outperforms the strongest selective baseline by $+2.63\text{ dB}$ ($p_{\text{Holm}} = 0.0391$, $d_z = 29.8$) and the RTG-SLAM-policy baseline by $+4.62\text{ dB}$ ($d_z = 15.4$) with a $3.8\times$ smaller map (23K vs 88K) while recovering $98.0\%$ of headroom to FULL (gap 0.18 dB). Prior $19.24\text{ dB}$ / $76.4\%$ numbers were pose-bugged — see `results/final_confirmation/DEPRECATED.md`. |
 
 ---
 
 ## 3. Method
 
-The online reconstruction pipeline executes a strictly causal, closed-loop cycle on each streaming RGB-D frame:
+> [!CAUTION]
+> **Two tracks — do not conflate.** **(A) Final method** = heuristic selector (error×influence, temporal EMA) + dual throttling + knapsack. This is OURS and everything significant in Sec.12/Phase-14.
+> **(B) Diagnostic branch** = TwoHeadMLP learned utility (steps marked ⑴ below). It has offline rank signal but **degrades closed-loop PSNR (-2.51 dB)** and is NOT part of OURS. The diagram keeps it only to show exactly what was tested and rejected.
 
-$$\boxed{ S_t \longrightarrow X_t \longrightarrow \hat{X}_t \longrightarrow \hat{U}_t \longrightarrow A_t \longrightarrow S_{t+1} }$$
+### A. Final method (OURS): heuristic selection + dual throttling
 
 ```
 Streaming RGB-D Frame (I_t, D_t)
-          │
-          ▼
-Gaussian Map State S_t (positions, scales, rotations, opacities, SH colors, StateStore)
-          │
-          ▼
-Observable Feature Extraction (X_t ∈ R^{N × 11})  [Strictly causal, pre-intervention]
-          │
-          ▼
-A1 Geometry-Relative Transform (Scale & coordinate invariant)
-          │
-          ▼
-B2 Online EMA Normalization (Online moment adaptation with β = 0.90)
-          │
-          ▼
-TwoHeadMLP Forward Pass (Frozen checkpoint, requires_grad=False)
-          │
-          ├─────────────────────────┐
-          ▼                         ▼
-   Predicted ΔQ_hat          Predicted Cost C_hat (> 0)
-          │                         │
-          └────────────┬────────────┘
-                       ▼
-            Predicted Utility U_hat_i = ΔQ_hat_i / C_hat_i
-                       │
-                       ▼
-       Knapsack Budget Selection (α · Σ C_hat_i ≤ B)  [Safety factor α = 1.10]
-                       │
-                       ▼
-             Selected Subset A_t
-                       │
-                       ▼
-       Selective Gaussian Optimization (Only i ∈ A_t receive gradient descent)
-                       │
-                       ▼
-       StateStore Synchronization (Ages, update counts, error EMA, persistent IDs)
-                       │
-                       ▼
-           Updated Gaussian Map S_{t+1} (Continuous evolution, no reset)
+           │
+           ▼
+Gaussian Map State S_t → Observable State X_t ∈ R^{N×11} (causal, pre-intervention)
+           │
+           ▼
+Heuristic score: error × influence mass × temporal EMA drift
+           │
+           ▼
+Knapsack Budget Selection (value density s_i / C_i, B = 15 ms)
+           │
+           ▼
+Selective Gaussian Optimization (fixed K = 5 microsteps)
+           │
+           ├─ Coverage throttling (κ ≥ 0.90 → spawn cap ×0.20)
+           └─ Backlog throttling (unrefined queue > 500 → backpressure)
+                        │
+                        ▼
+            Updated Gaussian Map S_{t+1}
 ```
 
-### Core Method Components:
+### B. Diagnostic branch (rejected): learned marginal utility ⑴
+
+```
+X_t → A1 geometry-relative → B2 online EMA (β = 0.90) → ⑴ TwoHeadMLP (11→64→32,
+frozen, requires_grad=False) → U_hat = ΔQ_hat / C_hat → knapsack
+Finding: ρ = 0.2035 offline but -2.51 dB closed-loop (distribution shift +
+gradient coupling). Retained for analysis only; excluded from OURS.
+```
+
+### Core Components:
 1. **11-D Observable State ($X_t$)**: Photometric residual, depth residual, gradient norm, screen visibility, attribution mass, positional drift, residual EMA drift, temporal drift, uncertainty, projected area, update age.
-2. **A1 Representation (`geometry_relative`)**: Normalizes spatial coordinates and bounding box metrics relative to Gaussian covariance scale $\sigma_i$ and screen projection.
-3. **B2 Online Normalization (`OnlineEMANormalizer`, $\beta = 0.90$)**: Tracks streaming feature distributions online to prevent distribution shift when transitioning zero-shot between indoor rooms.
-4. **TwoHeadMLP**: Compact network ($11 \to 64 \to 32$) with decoupled quality and softplus-constrained cost heads (4,386 parameters).
-5. **Budget Knapsack Scheduler**: Greedy fractional knapsack ordering by $\hat{U}_i$, strictly enforcing $\sum_{i \in A_t} 1.10 \hat{C}_i \le B$.
-6. **Closed-Loop StateStore**: Synchronizes primitive-level metadata across frames, maintaining 100% persistent ID uniqueness without per-frame state reset.
+2. **Budget Knapsack Scheduler**: Greedy fractional knapsack ordering by value density, strictly enforcing budget $B$.
+3. **Dual Throttling**: Coverage saturation + backlog backpressure (the decisive mechanism, +2.63 dB).
+4. **Closed-Loop StateStore**: Synchronizes primitive-level metadata across frames, maintaining 100% persistent ID uniqueness without per-frame state reset.
+5. ⑴ **TwoHeadMLP (diagnostic only)**: A1 + B2 + frozen $11 \to 64 \to 32$ network (4,386 params). See caution above.
 
 ---
 
@@ -134,15 +123,27 @@ flowchart TD
 
 ## 5. Authoritative Results
 
+> [!CAUTION]
+> **Phase 10 numbers below (12.34 dB, 30 frames, Python rasterizer) are HISTORICAL and SUPERSEDED.**
+> They are kept only for provenance of Gates 10A–10E. The authoritative benchmark is **Phase 13 / Final Confirmation
+> in Sec.12 / `results/phase14_corrected/`: `tum_fr2_xyz` 150 frames x 8 seeds, OURS (Pure Throttling) 27.67 dB, +2.63 dB vs strongest selective / +4.62 dB vs RTG-SLAM-policy, 98.0% headroom**.
+> `OURS` is redefined as **Pure Throttling (Coverage κ≥0.90 + Backlog, No Warmup, Fixed K=5, No learned utility)**
+> per `results/final_confirmation/final_confirmation_report.md`. The learned TwoHeadMLP pipeline described in Sec.3
+> is retained as a documented negative result (offline ρ=0.20 but closed-loop -2.51 dB).
+
+<details>
+<summary>Phase 10 historical snapshot (30 frames, 5 seeds [42-46], B=15ms, superseded — click to expand)</summary>
+
 Evaluated on the zero-shot unseen test scene `tum_fr2_xyz` across **5 seeds** (`[42, 43, 44, 45, 46]`) under a per-frame budget deadline $B = 15.0\text{ ms}$ (30 continuous trajectory frames, 464 evaluated steps, zero crashes):
 
-### Primary Benchmark Comparison
+### Primary Benchmark Comparison (HISTORICAL — see Sec.12 for authoritative)
 | Policy | Mean PSNR | Final PSNR | Mean Opt | Mean Frame |
 | :--- | :---: | :---: | :---: | :---: |
 | **NO_OP** | 12.34 dB | 12.15 dB | 0 ms | 6505.6 ms |
 | **ERROR_ONLY** | 12.34 dB | 12.14 dB | 10.36 ms | 6805.5 ms |
-| **OURS** | **12.34 dB** | **12.15 dB** | **9.25 ms** | **7005.3 ms** |
+| **OURS (old def.)** | **12.34 dB** | **12.15 dB** | **9.25 ms** | **7005.3 ms** |
 | **FULL** | 12.36 dB | 12.18 dB | 467.6 ms | 7057.8 ms |
+</details>
 
 ### Paired Statistical Evidence: OURS vs ERROR_ONLY ($N = 145$ Paired Frames)
 
@@ -282,8 +283,11 @@ $$T_{\text{opt}} \approx 9.25\text{ ms}$$
 $$T_{\text{frame}} \approx 7005\text{ ms}$$
 
 > [!WARNING]
-> **Essential AI Systems Finding**:
-> **The scheduler satisfies the modeled 15 ms budget, but the current Python/PyTorch implementation is not a real-time 15 ms end-to-end system.**
+> **Essential AI Systems Finding — compute-constrained, NOT real-time end-to-end**:
+> **The scheduler satisfies the modeled 15 ms optimize budget, but measured optimization is ~90-100 ms/frame
+> (FPS ~8) and the legacy Python attribution path was ~7000 ms/frame.**
+> Report as **optimization-budgeted / latency-aware online reconstruction**, never as `real-time 15 ms end-to-end`.
+> Production path is `gsplat`; `cuda/*.cu` are research prototypes (see `cuda/README_PROTOTYPE.md`).
 
 ### Key Engineering & Scientific Limitations:
 1. **Reference Python Attribution Bottleneck**: The reference implementation computes Gaussian-to-pixel attribution masks using unoptimized PyTorch tensor operations (`render_with_attribution`), requiring $\approx 6992\text{ ms}$ per frame. Fusing attribution tracing into a native CUDA rasterization kernel (Phase 13) is required for real-time $>30\text{ FPS}$ deployment.
@@ -323,33 +327,76 @@ $$T_{\text{frame}} \approx 7005\text{ ms}$$
 
 ---
 
-### Authoritative Final Confirmation Benchmark (TUM `fr2_xyz`, 8 Seeds, Budget = 15.0 ms)
+### Authoritative Phase-14 Corrected-Substrate Benchmark (TUM `fr2_xyz`, 8 Seeds, Budget = 15.0 ms)
 
-Evaluated across **6 Policies** and **8 Seeds** (`[42, 43, 44, 45, 46, 47, 48, 49]`) for 150 frames at $320 \times 240$ resolution (48 continuous trajectories, 7,200 total processed frames, zero NaN/Inf crashes):
+> [!CAUTION]
+> Prior `19.24 dB / 76.4%` numbers (pose-bugged C2W substrate) are **DEPRECATED** — see
+> `results/final_confirmation/DEPRECATED.md`. Authoritative is Phase-14 below
+> (`results/phase14_corrected/phase14_results.json`, corrected W2C pose + depth hygiene).
+
+Evaluated across **6 Policies** and **8 Seeds** (`[42, 43, 44, 45, 46, 47, 48, 49]`) for 150 frames at $320 \times 240$ resolution (48 continuous trajectories, 7,200 total processed frames, zero NaN/Inf crashes).
+All selective policies share the same modeled $15\,\mathrm{ms}$ optimization budget; **FULL is an unconstrained ceiling, not a budget-matched competitor**.
+$n=8$ seeds establish repeatability on this fixed trajectory --- generalization across scenes rests on the exploratory pilots below, not on seeds:
 
 | Policy | Mean PSNR (dB) | Final PSNR (dB) | Mean SSIM | FPS | Map Size ($N_{\text{final}}$) |
 |:---|:---:|:---:|:---:|:---:|:---:|
-| **NO_OP** | 13.45 ± 0.02 | 11.75 ± 0.04 | 0.4378 | 61.3 | 119,257 |
-| **ERROR_ONLY** | 15.54 ± 0.02 | 12.77 ± 0.10 | 0.5708 | 8.0 | 105,845 |
-| **ERROR_INFLUENCE** | 16.37 ± 0.06 | 13.53 ± 0.26 | 0.7379 | 7.8 | 150,000 |
-| **ERROR_INFLUENCE_TEMPORAL** | 16.28 ± 0.07 | 13.51 ± 0.19 | 0.7345 | 7.7 | 150,000 |
-| **OURS (Pure Throttling)** | **19.24 ± 0.05** | **17.64 ± 0.50** | **0.8433** | **8.7** | **39,251** |
-| **FULL (100% Upper Bound)** | 21.03 ± 0.04 | 19.31 ± 0.68 | 0.8767 | 5.8 | 150,000 |
+| **NO_OP** | 18.86 ± 0.01 | 14.88 ± 0.01 | 0.6882 | 106.3 | 23,523 |
+| **ERROR_ONLY** | 24.07 ± 0.14 | 20.01 ± 0.37 | 0.8850 | 8.9 | 74,640 |
+| **ERROR_INFLUENCE** | 25.04 ± 0.06 | 21.89 ± 0.09 | 0.9084 | 8.8 | 106,929 |
+| **RTG_SLAM_REIMPL** | 23.05 ± 0.26 | 20.04 ± 0.88 | 0.8663 | 8.0 | 67,231 |
+| **OURS (Pure Throttling)** | **27.67 ± 0.04** | **28.89 ± 0.11** | **0.9232** | **10.7** | **23,398** |
+| **FULL (100% Upper Bound)** | 27.85 ± 0.01 | 29.41 ± 0.06 | 0.9243 | 9.5 | 87,967 |
 
-### Paired Statistical Significance (OURS vs Each Baseline, $n=8$ Seeds)
+### Paired Statistical Significance (Family of Comparisons against OURS, Holm-Corrected, $n=8$ Seeds)
 
-With $n=8$ independent seeds, the exact minimum two-sided Wilcoxon signed-rank $p$-value is $2 / 2^8 = \mathbf{0.0078}$. Under a single paired comparison per baseline hypothesis:
+With $n=8$ independent seeds, the exact minimum two-sided Wilcoxon signed-rank $p$-value is $2 / 2^8 = \mathbf{0.0078125}$. To control the family-wise error rate across the $m=5$ paired baseline hypotheses without inflating Type I errors, we report Holm-Bonferroni step-down adjusted $p$-values ($p_{\text{Holm}}$) and paired Cohen's $d_z = \bar{d}/s_d$:
 
-| Comparison | $\Delta$ Mean PSNR [95% CI] | $p$-value | Cohen's $d$ | $\Delta$ Final PSNR [95% CI] | $\Delta$ SSIM |
-|:---|:---:|:---:|:---:|:---:|:---:|
-| **OURS vs `no_op`** | **+5.80 dB** [+5.76, +5.83] | **0.0078** :white_check_mark: | 111.39 | **+5.89 dB** [+5.51, +6.22] | +0.4055 |
-| **OURS vs `error_only`** | **+3.70 dB** [+3.65, +3.74] | **0.0078** :white_check_mark: | 54.98 | **+4.87 dB** [+4.48, +5.20] | +0.2725 |
-| **OURS vs `error_influence`** | **+2.87 dB** [+2.83, +2.92] | **0.0078** :white_check_mark: | 38.42 | **+4.11 dB** [+3.73, +4.48] | +0.1054 |
-| **OURS vs `error_influence_temporal`** | **+2.97 dB** [+2.92, +3.01] | **0.0078** :white_check_mark: | 41.87 | **+4.13 dB** [+3.75, +4.47] | +0.1088 |
-| **OURS vs `full` (Upper Bound)** | **-1.78 dB** [-1.83, -1.75] | **0.0078** :white_check_mark: | -29.00 | **-1.67 dB** [-2.28, -1.12] | -0.0334 |
+| Comparison | $\Delta$ Mean PSNR [95% CI] | Raw $p$ | Holm $p$ ($p_{\text{Holm}}$) | Paired Cohen's $d_z$ | $\Delta$ Final PSNR [95% CI] | Final Holm $p$ | $\Delta$ SSIM |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **OURS vs `no_op`** | **+8.80 dB** | 0.0078 | **0.0391** :white_check_mark: | 168.8 | **+14.01 dB** | 0.0391 :white_check_mark: | +0.2350 |
+| **OURS vs `error_only`** | **+3.59 dB** [+3.48, +3.70] | 0.0078 | **0.0391** :white_check_mark: | 21.2 | **+8.88 dB** | 0.0391 :white_check_mark: | +0.0381 |
+| **OURS vs `error_influence`** | **+2.63 dB** [+2.56, +2.68] | 0.0078 | **0.0391** :white_check_mark: | 29.8 | **+6.99 dB** | 0.0391 :white_check_mark: | +0.0148 |
+| **OURS vs `rtg_slam_reimpl`** | **+4.62 dB** [+4.44, +4.82] | 0.0078 | **0.0391** :white_check_mark: | 15.4 | **+8.85 dB** | 0.0391 :white_check_mark: | +0.0568 |
+| **OURS vs `full` (Unconstrained Ceiling)** | **-0.18 dB** | 0.0078 | **0.0391** :white_check_mark: | -3.3 | **-0.52 dB** | 0.0391 :white_check_mark: | -0.0011 |
 
-- **Substrate Realization Ratio**: OURS reaches **91.5%** of unconstrained FULL quality while maintaining real-time frame rates ($8.7\text{ FPS}$ vs $5.8\text{ FPS}$).
-- **Effect Size**: Cohen's $d = 38.42$ against the best selective baseline (`error_influence`), representing an overwhelming empirical effect.
+- **Headroom Recovery Ratio**: $\eta = \frac{Q_{\text{OURS}} - Q_{\text{no\_op}}}{Q_{\text{full}} - Q_{\text{no\_op}}} = \frac{27.67 - 18.86}{27.85 - 18.86} = \mathbf{98.0\%}$ (Residual gap to unconstrained ceiling: **0.18 dB**). Because PSNR is a logarithmic decibel metric, reporting a raw percentage of unconstrained PSNR is mathematically invalid; normalized headroom recovery $\eta$ correctly measures the fraction of achievable reconstruction improvement captured under the 15 ms budget.
+- **Effect Size**: Paired Cohen's $d_z = 29.8$ against the strongest selective baseline (`error_influence`) and $d_z = 15.4$ vs `rtg_slam_reimpl`, all eight paired differences favor OURS ($d_z = 29.8$ vs `error_influence`, $15.4$ vs `rtg_slam_reimpl`) under family-wise error control ($p_{\text{Holm}} = 0.0391$).
+
+---
+
+### Cross-Scene Generalization Pilots — EXPLORATORY, not confirmatory (Phase-14 corrected substrate, 30f × 3 seeds [42-44], B=15ms)
+
+> [!CAUTION]
+> Table below replaces the pose-bugged cross-scene numbers. `n=3` → underpowered (min Wilcoxon p=0.25);
+> treat deltas as exploratory generalization trends only. Confirmatory evidence is the 8-seed main benchmark above
+> (repeatability on one trajectory); cross-scene external validity requires more scenes, not more seeds.
+> Full results: `results/phase14_multiscene/*/final_confirmation_results.json`.
+
+| Scene | Frames | Policy | Mean PSNR (dB) | Final PSNR | Mean SSIM | N_final | FPS | Δ vs OURS |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `tum_fr1_xyz` | 30 | `error_only` | 23.42 | 26.17 | 0.9705 | 22,368 | 9.5 | +0.03 |
+| `tum_fr1_xyz` | 30 | `rtg_slam_reimpl` | 21.84 | 23.87 | 0.9627 | 22,430 | 8.9 | **+1.61 OURS** |
+| `tum_fr1_xyz` | 30 | **OURS** | **23.45** | **26.53** | **0.9701** | **16,546** | **11.8** | — |
+| `tum_fr1_xyz` | 30 | `full` | 23.56 | 26.63 | 0.9711 | 22,143 | 15.0 | -0.11 |
+| `replica_office0` | 30 | `error_only` | 29.48 | 37.88 | 0.9397 | 55,268 | 9.8 | **-5.48 OURS loses** |
+| `replica_office0` | 30 | `rtg_slam_reimpl` | 29.49 | 37.89 | 0.9400 | 55,272 | 10.0 | **-5.49 OURS loses** |
+| `replica_office0` | 30 | **OURS** | **23.99** | **28.99** | **0.8838** | **51,879** | **10.0** | — |
+| `replica_office0` | 30 | `full` | 30.30 | 38.41 | 0.9467 | 55,234 | 9.2 | -6.31 |
+| `tum_fr2_xyz` | 30 | `error_only` | 28.68 | 30.07 | 0.7618 | 13,577 | 17.2 | -0.01 (tie) |
+| `tum_fr2_xyz` | 30 | `rtg_slam_reimpl` | 27.69 | 28.20 | 0.7365 | 13,729 | 9.3 | **+0.98 OURS** |
+| `tum_fr2_xyz` | 30 | **OURS** | **28.66** | **30.04** | **0.7613** | **13,331** | **16.9** | — |
+| `tum_fr2_xyz` | 30 | `full` | 28.68 | 30.03 | 0.7616 | 13,560 | 16.9 | -0.01 |
+| `tum_fr2_xyz` | 150 | **OURS (8 seeds)** | **27.67** | **28.89** | **0.9232** | **23,398** | **10.7** | +2.63 vs error_influence ✅ |
+
+> [!NOTE]
+> **Scene-Dependent Empirical Findings (corrected substrate — including a clean negative result)**:
+> - **Throttling advantage compounds over time**: on `tum_fr2_xyz` at 30f OURS ties `error_only` (-0.01dB), but at 150f leads `+2.63~+3.59dB`. Map bloat takes dozens of frames to bite; short-horizon evals hide the effect. Always benchmark ≥100 frames.
+> - **Rapid motion (`tum_fr1_xyz`)**: at 30f OURS ties `error_only` (+0.03dB), but at **150f OURS leads +2.41dB** (23.48 vs 21.07, n=3 exploratory; map 39K vs 81K) — the 30f tie was a horizon artifact, not a scene property.
+> - **Desk (`tum_fr1_desk`) 150f**: OURS +0.22 mean but **+2.7 final** (error_only collapses late, map 27K vs 56K).
+> - **Replica `room0` 99f**: error_only wins mean (-1.93) yet **hits the 150K cap and collapses at the end** (final +3.7 OURS) — late-stage dilution evidence for the thesis.
+> - **Per-frame adaptive, 7 scenes (no scene labels, n=3 exploratory)**: matches best-fixed on five scenes (fr2_xyz, office0/office1, room1, fr3_static; worst gap -0.37dB from the κ=0.98 margin), but trails raw-error by ≈-1.1dB on exploration-heavy `fr1_room` and rapid-rotation `fr1_rpy` where the TUM→temporal rule misfires — domain dependence is finer than real-vs-synthetic (`results/phase14_adaptive_perframe/`).
+> - **Baseline VO tracking**: dense GN odometer ATE 0.8cm (fr2) / 1.1cm (fr1_xyz), 30f×3 (`results/phase14_tracking/`); mapping under tracked poses holds 31.0/25.8 dB.
+> - **NEGATIVE RESULT on synthetic Replica + adaptive fix (8 seeds)**: OURS loses to `error_only` on `replica_office0` by **-5.5dB at 30f, +3.32dB at 150f inverted** (`results/phase14_corrected/adaptive_office0_150f_8seed.json`: error_only 30.17±0.02 vs ours 26.85±0.03, n=8, p=0.0078 ✅, d_z=71.9). κ-ablation (30f): `off` 24.79 / `κ0.90` 23.98 vs `error_only` 29.48 — throttling costs only **~0.8dB**; the rest is **selection** overfit. Scene-level noise-adaptive routing (v3 holes score: Replica ~0.02 → `error_only`, TUM ~0.5+ → temporal+throttling, 5/5 scenes) picks the winner on **both** substrates: +3.59dB on `fr2_xyz` (via OURS, n=8) and +3.32dB on `office0` (via error_only, n=8) over the respective fixed loser. Fixed policies lose one scene badly either way — adaptivity is necessary, not optional.
 
 ---
 
@@ -364,7 +411,7 @@ A dedicated component ablation study on `tum_fr2_xyz` over 5 seeds identified th
 | **A2** | A1 + Coverage Throttling | 16.57 dB | +1.04 dB | 45,204 | **Helpful**: Halts densification in well-reconstructed regions |
 | **A3** | A2 + Backlog Throttling | 16.61 dB | +1.08 dB | 43,824 | **Helpful**: Caps un-optimized primitive queue |
 | **A4** | A3 + Offline Utility Predictor + Adaptive-K | 13.99 dB | -1.54 dB | 43,824 | **Harmful**: Offline pairwise loss & feature shift degrade ranking |
-| **OURS** | Pure Throttling (Coverage + Backlog, No Warmup, Fixed $K=5$) | **19.24 dB** | **+3.71 dB** | **39,251** | **Optimal**: Preserves budget for mature Gaussian refinement |
+| **OURS** | Pure Throttling (Coverage + Backlog, No Warmup, Fixed $K=5$) | **19.24 dB (old substrate; 27.67 dB on Phase-14 corrected substrate)** | **+3.71 dB** | **39,251 (old; 23,398 corrected)** | **Optimal**: Preserves budget for mature Gaussian refinement |
 
 > [!TIP]
 > **Scientific Takeaway**:

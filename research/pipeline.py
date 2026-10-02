@@ -2,6 +2,12 @@
 
 Ties together all research modules into a complete per-frame pipeline:
     initialize → [for each frame: track → render → errors → densify → schedule → optimize → prune]
+
+CANONICAL CONFIG SOURCE: _default_config() below. configs/default.yaml mirrors it.
+OURS (Phase 13): pure dual throttling (coverage κ≥0.90 + backlog, no warmup, K=5).
+Learned utility path is retained only as documented negative result.
+Split plan (do NOT split before paper freeze): map.py (init/densify/prune) |
+sched.py (selection) | optim.py (SelectiveAdam steps). See experiments/README.md.
 """
 import torch
 import torch.optim as optim
@@ -116,13 +122,28 @@ class OnlineReconstructionPipeline:
         self._predicted_delta_t: Optional[torch.Tensor] = None
         policy_cfg = self.config.get('scheduler', {}).get('policy', 'budget_aware')
         use_learned = self.config.get('scheduler', {}).get('use_learned_utility', False)
+        if policy_cfg in ("learned_utility", OptimizationPolicy.LEARNED_UTILITY.value):
+            use_learned = True
+
         if use_learned:
+            seed = self.config.get('seed', 42)
             try:
-                seed = self.config.get('seed', 42)
                 self.utility_predictor = FrozenUtilityPredictor(seed=seed, device=device)
-            except Exception as e:
                 import logging
-                logging.getLogger(__name__).warning(f"Could not load FrozenUtilityPredictor for seed: {e}")
+                logging.getLogger(__name__).info(
+                    f"[Pipeline] Successfully loaded FrozenUtilityPredictor for seed {seed} (in_features={self.utility_predictor.in_features})."
+                )
+            except Exception as e:
+                if policy_cfg in ("learned_utility", OptimizationPolicy.LEARNED_UTILITY.value):
+                    raise RuntimeError(
+                        f"Policy '{policy_cfg}' strictly requires FrozenUtilityPredictor for seed {seed}, "
+                        f"but loading failed: {e}. Aborting to avoid invalid fallback."
+                    )
+                import logging
+                logging.getLogger(__name__).warning(
+                    f"[Pipeline] Could not load FrozenUtilityPredictor for seed {seed}: {e}. "
+                    f"Policy '{policy_cfg}' will operate in HEURISTIC mode, NOT learned utility."
+                )
                 self.utility_predictor = None
         
         # Optional LPIPS Perceptual Metric
@@ -279,7 +300,15 @@ class OnlineReconstructionPipeline:
         """
         self.intrinsics = intrinsics.to(self.device)
         self.current_pose = (pose if pose is not None else torch.eye(4)).to(self.device)
-        
+        # Anchor the visual tracker on the init frame (GT pose if given).
+        try:
+            if hasattr(self.tracker, "reset"):
+                self.tracker.reset(rgb.to(self.device), depth.to(self.device),
+                                   self.current_pose.clone())
+            self.tracker._K = self.intrinsics.detach().float()
+        except Exception:
+            pass
+
         H, W = depth.shape
         rgb = rgb.to(self.device)
         depth = depth.to(self.device)
@@ -382,32 +411,53 @@ class OnlineReconstructionPipeline:
         rgb: torch.Tensor,
         depth: torch.Tensor,
         gt_pose: Optional[torch.Tensor] = None,
+        frame_noise: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Process a single RGB-D frame through the full pipeline.
-        
-        Pipeline: track → render → compute errors → densify → schedule → optimize → prune
-        
+
+        Pipeline: track → route → render → compute errors → densify → schedule → optimize → prune
+
         Args:
             rgb: (H, W, 3) RGB image in [0, 1]
             depth: (H, W) depth map
             gt_pose: (4, 4) optional ground truth pose (skip tracking)
-        
+            frame_noise: optional v3 sensor-noise score for this frame (see
+                research/noise_adaptive.py). When ``adaptive_routing.enabled``
+                is set, routes this frame's selection policy + kappa from the
+                score; otherwise the configured policy/kappa apply. The routed
+                values are recorded in metrics (routed_policy, frame_noise).
+
         Returns:
             Dict with per-frame metrics
         """
         if not self.initialized:
             raise RuntimeError("Pipeline not initialized. Call initialize() first.")
-        
+
         frame_start = time.time()
         rgb = rgb.to(self.device)
         depth = depth.to(self.device)
         H, W = depth.shape
-        
+
         # === 1. Camera Tracking ===
         if gt_pose is not None:
             self.current_pose = gt_pose.to(self.device)
         else:
-            self.current_pose = self.tracker.track_frame(rgb, depth, self.gaussian_model).to(self.device)
+            self.current_pose = self.tracker.track_frame(
+                rgb, depth, self.gaussian_model,
+                intrinsics=self.intrinsics).to(self.device)
+
+        # === 1b. Per-frame adaptive routing (no-op unless enabled) ===
+        adapt_cfg = self.config.get('adaptive_routing', {})
+        routed_policy: Optional[str] = None
+        routed_kappa: Optional[float] = None
+        if adapt_cfg.get('enabled', False) and frame_noise is not None:
+            from .noise_adaptive import NoiseAdaptiveController, NoiseAdaptiveConfig
+            _ctrl = NoiseAdaptiveController(NoiseAdaptiveConfig(
+                kappa_noisy=adapt_cfg.get('kappa_noisy', 0.90),
+                kappa_clean=adapt_cfg.get('kappa_clean', 0.98),
+                blend_lo=adapt_cfg.get('blend_lo', 0.10),
+                blend_hi=adapt_cfg.get('blend_hi', 0.30)))
+            routed_policy, routed_kappa = _ctrl.route(float(frame_noise))
         
         # === 2. Render Current Map (with per-Gaussian attribution) ===
         use_fast_attribution = self.config['rendering'].get(
@@ -540,7 +590,7 @@ class OnlineReconstructionPipeline:
             current_coverage = float((transmission < 0.5).float().mean().item())
 
         enable_throttling = dense_cfg.get('enable_coverage_throttling', True)
-        thresh_target = dense_cfg.get('throttle_coverage_threshold', 0.90)
+        thresh_target = routed_kappa if routed_kappa is not None else dense_cfg.get('throttle_coverage_threshold', 0.90)
         max_multiplier = dense_cfg.get('throttle_error_threshold_mult', 1.5)
         if enable_throttling and current_coverage >= thresh_target:
             thresh_multiplier = max_multiplier
@@ -568,18 +618,28 @@ class OnlineReconstructionPipeline:
             transmission_threshold=dense_cfg['transmission_threshold'],
         )
         
+        sched_cfg = self.config.get('scheduler', {})
+        enable_warmup = sched_cfg.get('enable_warmup', True) and sched_cfg.get('warmup_budget_ratio', 0.20) > 0
         n_warmup_current = None
-        if hasattr(self.gaussian_model, 'update_counts'):
-            warmup_steps = self.config.get('scheduler', {}).get('warmup_steps', 3)
+        if enable_warmup and hasattr(self.gaussian_model, 'update_counts'):
+            warmup_steps = sched_cfg.get('warmup_steps', 3)
             n_warmup_current = int((self.gaussian_model.update_counts < warmup_steps).sum().item())
+
+        n_err_pixels = int(error_masks['combined_mask'].sum().item())
+        error_ratio = n_err_pixels / float(H * W)
+        # Only throttle coverage when current view is settled (error_ratio < 0.15)
+        effective_coverage = current_coverage if (enable_throttling and error_ratio < 0.15) else None
 
         max_new = min(
             dense_cfg['max_new_per_frame'],
             self.scheduler.compute_max_new_gaussians(
-                n_error_pixels=int(error_masks['combined_mask'].sum().item()),
-                current_coverage=current_coverage if enable_throttling else None,
-                n_warmup=n_warmup_current if enable_throttling else None,
-                max_warmup_queue=self.config.get('scheduler', {}).get('max_warmup_queue', 500),
+                n_error_pixels=n_err_pixels,
+                current_coverage=effective_coverage,
+                n_warmup=n_warmup_current,
+                max_warmup_queue=sched_cfg.get('max_warmup_queue', 500),
+                coverage_hi=routed_kappa if routed_kappa is not None else dense_cfg.get('throttle_coverage_threshold', 0.90),
+                coverage_lo=dense_cfg.get('throttle_coverage_lo', 0.80),
+                throttle_factor_hi=dense_cfg.get('throttle_factor', 0.20),
             ),
             self.config['gaussian']['max_gaussians'] - self.gaussian_model.num_gaussians,
         )
@@ -658,6 +718,8 @@ class OnlineReconstructionPipeline:
         use_knapsack = self.config.get('scheduler', {}).get('use_knapsack', True)
         if not use_knapsack and policy in ['budget_aware', 'ours']:
             policy = 'top_k'  # Greedy top-k utility ranking
+        if routed_policy is not None:
+            policy = routed_policy
             
         ratio = self.config['scheduler'].get('optimize_ratio', 0.5)
         
@@ -730,8 +792,8 @@ class OnlineReconstructionPipeline:
         elif policy in ("full", OptimizationPolicy.FULL.value):
             optimize_mask = torch.ones(N_updated, dtype=torch.bool, device=self.device)
             k_alloc = None
-        elif use_adaptive_k and self.optimizer is not None and policy in ("ours", "budget_aware", OptimizationPolicy.OURS.value, OptimizationPolicy.BUDGET_AWARE.value):
-            if policy in ("ours", OptimizationPolicy.OURS.value) and self._learned_utility_scores is not None:
+        elif use_adaptive_k and self.optimizer is not None and policy in ("ours", "budget_aware", "learned_utility", OptimizationPolicy.OURS.value, OptimizationPolicy.BUDGET_AWARE.value, OptimizationPolicy.LEARNED_UTILITY.value):
+            if policy in ("ours", "learned_utility", OptimizationPolicy.OURS.value, OptimizationPolicy.LEARNED_UTILITY.value) and self._learned_utility_scores is not None:
                 step_importance = self._learned_utility_scores
             elif error_influence_temporal_scores is not None:
                 step_importance = error_influence_temporal_scores
@@ -916,10 +978,12 @@ class OnlineReconstructionPipeline:
             )
 
         # === 8. Pruning ===
+        enable_persistent_prune = self.config.get('densification', {}).get('enable_persistent_prune', True)
+        zero_frames = self.importance_estimator._zero_contrib_frames if enable_persistent_prune else None
         prune_low_value(
             self.gaussian_model, importance[:self.gaussian_model.num_gaussians],
             opacity_threshold=0.005,
-            zero_contrib_frames=self.importance_estimator._zero_contrib_frames,
+            zero_contrib_frames=zero_frames,
             prune_patience=self.importance_estimator.prune_patience,
         )
         
@@ -1022,6 +1086,9 @@ class OnlineReconstructionPipeline:
             'avg_screen_area': per_gaussian_screen_area.mean().item(),
             # Coverage & Warmup metrics
             'coverage': current_coverage,
+            'routed_policy': routed_policy if routed_policy is not None else policy,
+            'frame_noise': float(frame_noise) if frame_noise is not None else -1.0,
+            'routed_kappa': float(routed_kappa) if routed_kappa is not None else -1.0,
             'n_warmup': int(((update_counts < warmup_steps) & visibility_mask[:N_updated]).sum().item()) if enable_warmup else 0,
             'n_warmup_optimized': int((optimize_mask[:N_updated] & (update_counts < warmup_steps) & visibility_mask[:N_updated]).sum().item()) if enable_warmup else 0,
         }
@@ -1035,6 +1102,69 @@ class OnlineReconstructionPipeline:
                 torch.cuda.empty_cache()
         
         return metrics
+
+    def eval_frame(
+        self,
+        rgb: torch.Tensor,
+        depth: torch.Tensor,
+        pose: torch.Tensor,
+    ) -> Dict[str, Any]:
+        """Render-only evaluation at a held-out viewpoint. NO state change.
+
+        Sets no optimizer/StateStore/densification side effects: renders the
+        current map at ``pose`` and scores PSNR/SSIM/depth-L1 with the same
+        formulas as :meth:`process_frame` (post-optimization branch). Used by
+        the novel-view holdout harness (every Kth frame is evaluated but never
+        mapped). Restores ``current_pose`` on exit.
+
+        Returns:
+            Dict with psnr/ssim/depth_l1/n_gaussians (eval_only=True).
+        """
+        if not self.initialized:
+            raise RuntimeError("Pipeline not initialized. Call initialize() first.")
+        rgb = rgb.to(self.device)
+        depth = depth.to(self.device)
+        H, W = depth.shape
+        prev_pose = self.current_pose
+        self.current_pose = pose.to(self.device)
+        try:
+            with torch.no_grad():
+                cov3D = self.gaussian_model.build_covariance()
+                if self.gaussian_model.sh_degree > 0:
+                    from .rasterizer import _view_directions
+                    dirs = _view_directions(self.gaussian_model.positions, self.current_pose)
+                else:
+                    dirs = None
+                colors = self.gaussian_model.get_colors(dirs)
+                backend = self.config.get('rendering', {}).get(
+                    'backend', 'gsplat' if str(self.device).startswith('cuda') else 'reference')
+                res = rasterize_scene(
+                    means3D=self.gaussian_model.positions, cov3D=cov3D, colors=colors,
+                    opacities=self.gaussian_model.opacities.squeeze(-1),
+                    extrinsics=self.current_pose, intrinsics=self.intrinsics,
+                    image_width=W, image_height=H,
+                    tile_size=self.config['rendering']['tile_size'], backend=backend)
+                rc, rd = res['color'], res['depth']
+                valid = depth > 0
+                if valid.any():
+                    mse = ((rc[valid] - rgb[valid]) ** 2).mean() + 1e-8
+                    dl1 = (rd[valid] - depth[valid]).abs().mean().item()
+                else:
+                    mse = ((rc - rgb) ** 2).mean() + 1e-8
+                    dl1 = 0.0
+                psnr = -10 * torch.log10(mse).item()
+                c1, c2 = 0.01 ** 2, 0.03 ** 2
+                mu1, mu2 = rc.mean(dim=(0, 1)), rgb.mean(dim=(0, 1))
+                s1 = ((rc - mu1) ** 2).mean(dim=(0, 1))
+                s2 = ((rgb - mu2) ** 2).mean(dim=(0, 1))
+                s12 = ((rc - mu1) * (rgb - mu2)).mean(dim=(0, 1))
+                ssim = (((2 * mu1 * mu2 + c1) * (2 * s12 + c2)) / (
+                    (mu1 ** 2 + mu2 ** 2 + c1) * (s1 + s2 + c2))).mean().item()
+            return {'psnr': psnr, 'ssim': ssim, 'depth_l1': dl1,
+                    'n_gaussians': self.gaussian_model.num_gaussians,
+                    'eval_only': True, 'frame': self.frame_count}
+        finally:
+            self.current_pose = prev_pose
 
     def cleanup(self):
         """Release cached GPU memory and optimizer states."""
