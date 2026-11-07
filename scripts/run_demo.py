@@ -25,10 +25,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from research.pipeline import OnlineReconstructionPipeline
-from research.rasterizer import render as rasterize_scene
-from research.phase10_runtime import load_phase10_sequence
-from experiments.run_phase13_frozen_benchmark import build_pipeline_config
+from src.core.pipeline import OnlineReconstructionPipeline
+from src.core.rasterizer import render as rasterize_scene
+from src.utility.closed_loop_runtime import load_benchmark_sequence
+from experiments.run_frozen_benchmark import build_pipeline_config
 
 
 def export_ply_colored_points(filepath: Path, positions: np.ndarray, colors: np.ndarray):
@@ -322,7 +322,7 @@ def main():
 
     # 1. Load Dataset
     print(f"\n[1/5] Loading RGB-D frames for scene '{args.scene}' at {W}x{H}...")
-    frames, intrinsics = load_phase10_sequence(
+    frames, intrinsics = load_benchmark_sequence(
         scene_name=args.scene,
         n_frames=n_frames,
         H=H,

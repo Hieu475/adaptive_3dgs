@@ -12,8 +12,8 @@ sys.path.insert(0, str(ROOT))
 
 from experiments.run_dilution_factorial import config_for
 from experiments.run_matched_dilution_controls import run_arm, save_pair
-from experiments.run_phase13_frozen_benchmark import load_phase10_sequence
-from research.reproducibility import create_provenance_manifest
+from experiments.run_frozen_benchmark import load_benchmark_sequence
+from src.evaluation.reproducibility import create_provenance_manifest
 
 
 TARGETS_PATH = ROOT / "results" / "matched_dilution_controls" / "fixed_targets.json"
@@ -52,7 +52,7 @@ def main():
     for scene in args.scenes:
         if scene not in targets["scenes"]:
             raise ValueError(f"No frozen targets for {scene}")
-        frames, intrinsics = load_phase10_sequence(
+        frames, intrinsics = load_benchmark_sequence(
             scene_name=scene, n_frames=args.n_frames + 1, H=240, W=320, device=args.device)
         for seed in args.seeds:
             if "e1" in args.controls:

@@ -35,7 +35,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
-from research.pipeline import OnlineReconstructionPipeline  # noqa: E402
+from src.core.pipeline import OnlineReconstructionPipeline  # noqa: E402
 
 
 def summarize_update_counts(update_counts: torch.Tensor) -> dict:
@@ -54,10 +54,10 @@ def summarize_update_counts(update_counts: torch.Tensor) -> dict:
 
 
 def run(args):
-    from experiments.run_phase13_frozen_benchmark import build_pipeline_config, load_phase10_sequence
+    from experiments.run_frozen_benchmark import build_pipeline_config, load_benchmark_sequence
 
     n_load = args.n_frames + 1
-    frames, intrinsics = load_phase10_sequence(
+    frames, intrinsics = load_benchmark_sequence(
         scene_name=args.scene, n_frames=n_load, H=240, W=320, device="cpu",
     )
 
@@ -66,7 +66,7 @@ def run(args):
         cfg["gaussian"]["sh_degree"] = args.sh_degree
         # sh_degree controls num_sh_coeffs at GaussianModel construction time,
         # OnlineReconstructionPipeline must be able to read this from config.gaussian.sh_degree
-        # (see research/pipeline.py _default_config / initialize()).
+        # (see src/core/pipeline.py _default_config / initialize()).
     pipeline = OnlineReconstructionPipeline(config=cfg, device=args.device)
     pipeline.initialize(rgb=frames[0]["rgb"], depth=frames[0]["depth"],
                          intrinsics=intrinsics, pose=frames[0].get("pose", torch.eye(4)))

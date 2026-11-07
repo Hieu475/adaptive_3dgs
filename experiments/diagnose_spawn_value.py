@@ -2,7 +2,7 @@
 """Does the counterfactual spawn value separate TUM-like from Replica-like scenes?
 
 Runs the unthrottled raw-error baseline and, every ``--every`` frames, measures the value of the
-Gaussians spawned in the last ``--window`` frames on the incoming frame (research.growth_value).
+Gaussians spawned in the last ``--window`` frames on the incoming frame (src.control.growth_value).
 """
 import argparse
 import json
@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import experiments.run_throttle_ablation as abl  # noqa: E402
-from experiments.run_phase13_frozen_benchmark import load_phase10_sequence, run_policy_trajectory  # noqa: E402
-from research.growth_value import spawn_value  # noqa: E402
-from research.pipeline import OnlineReconstructionPipeline  # noqa: E402
+from experiments.run_frozen_benchmark import load_benchmark_sequence, run_policy_trajectory  # noqa: E402
+from src.control.growth_value import spawn_value  # noqa: E402
+from src.core.pipeline import OnlineReconstructionPipeline  # noqa: E402
 
 LOG = []
 _orig = OnlineReconstructionPipeline.process_frame
@@ -55,7 +55,7 @@ def main():
         self._diag = {"start": 10, "every": a.every, "window": a.window}
     OnlineReconstructionPipeline.__init__ = init
     for sc in a.scenes:
-        frames, intr = load_phase10_sequence(scene_name=sc, n_frames=a.n_frames + 1, H=240, W=320, device="cuda")
+        frames, intr = load_benchmark_sequence(scene_name=sc, n_frames=a.n_frames + 1, H=240, W=320, device="cuda")
         policy, cfg = abl.config_for(a.condition, a.seed, 15.0, "cuda")
         LOG.clear()
         run_policy_trajectory(policy=policy, seed=a.seed, frames=frames, intrinsics=intr, budget_ms=15.0,
