@@ -1,0 +1,15 @@
+{
+ "scene": "tum_fr3_sitting_static",
+ "seed": 42,
+ "condition": "tt_vgg",
+ "offset": 0,
+ "ate_rmse_m": 0.1347916505793907,
+ "ate_max_m": 0.1662909835577011,
+ "psnr_tracked": 29.69231472015381,
+ "psnr_final_map_at_gt_last10": 12.306375789642335,
+ "track_ms": 140.77129046122232,
+ "map_ms": 65.3806209564209,
+ "N_final": 19217,
+ "tt_m_final": 16.0,
+ "n_frames": 151
+}

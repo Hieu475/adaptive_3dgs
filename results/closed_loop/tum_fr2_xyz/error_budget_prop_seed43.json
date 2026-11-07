@@ -1,0 +1,15 @@
+{
+ "scene": "tum_fr2_xyz",
+ "seed": 43,
+ "condition": "error_budget_prop",
+ "offset": 0,
+ "ate_rmse_m": 0.06299562895351903,
+ "ate_max_m": 0.10816943645477295,
+ "psnr_tracked": 31.080306358337403,
+ "psnr_final_map_at_gt_last10": 15.642430591583253,
+ "track_ms": 147.43971665700275,
+ "map_ms": 85.49782117207845,
+ "N_final": 53490,
+ "tt_m_final": null,
+ "n_frames": 151
+}

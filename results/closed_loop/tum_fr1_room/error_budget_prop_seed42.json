@@ -1,0 +1,15 @@
+{
+ "scene": "tum_fr1_room",
+ "seed": 42,
+ "condition": "error_budget_prop",
+ "offset": 0,
+ "ate_rmse_m": 0.8392252438426228,
+ "ate_max_m": 1.5815627574920654,
+ "psnr_tracked": 16.788905131022137,
+ "psnr_final_map_at_gt_last10": 5.076379823684692,
+ "track_ms": 139.49207146962485,
+ "map_ms": 159.38514073689777,
+ "N_final": 113980,
+ "tt_m_final": null,
+ "n_frames": 151
+}

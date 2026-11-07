@@ -246,3 +246,30 @@ demo_output/
 # Held-out-view check (Tab. 9).
 !holdout_extension/**/*.json
 !holdout_extension/**/*.md
+
+# Quality at measured cost and estimated-pose runs (Tabs. 10-11).
+!compute_matched/**/*.json
+!compute_matched/**/*.md
+!tracked_poses/**/*.json
+!tracked_poses/**/*.md
+!closed_loop/
+!closed_loop/**/
+!closed_loop/**/*.json
+!closed_loop/**/*.md
+!count_cap/
+!count_cap/**/
+!count_cap/**/*.json
+!count_cap/**/*.md
+
+# Controller (TT / VGG) development, evaluation and diagnostics.
+!vgg_dev/**/*.json
+!vgg_dev/**/*.md
+!vgg_test/**/*.json
+!vgg_test/**/*.md
+!vgg_fresh/**/*.json
+!vgg_fresh/**/*.md
+!tt_dev/**/*.json
+!tt_pareto/**/*.json
+!tt_pareto/**/*.md
+!holdout_vgg/**/*.json
+!spawn_value_diag.json
