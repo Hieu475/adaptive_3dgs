@@ -282,6 +282,45 @@ def main():
             base = f"engKeepD{split.title()}{cname(a_)}Minus{cname(b_)}"
             setm(base + "Mean", float(d.mean()), "{:.2f}"); setm(base + "Worst", float(d.min()), "{:.2f}"); setm(base + "Pos", int((d > 0).sum()), "{:d}")
         setm(f"engKeep{split.title()}N", len(U), "{:d}")
+    # batched multi-view joint steps (one rasterizer call for the current and the replayed cameras)
+    for split in ("test", "fresh"):
+        U = RET[split]
+        for a_, b_ in (("k3_jrb", "orig"), ("k3_jr3b", "orig"), ("k3_jr3b", "k3_jr"), ("k3_jrb", "k3_jr")):
+            if not all(a_ in u and b_ in u for u in U.values()):
+                continue
+            d = np.array([np.mean([x["heldout_final"] for x in u[a_]]) - np.mean([x["heldout_final"] for x in u[b_]]) for u in U.values()])
+            base = f"engKeepD{split.title()}{cname(a_)}Minus{cname(b_)}"
+            setm(base + "Mean", float(d.mean()), "{:.2f}"); setm(base + "Worst", float(d.min()), "{:.2f}"); setm(base + "Pos", int((d > 0).sum()), "{:d}")
+        for c_ in ("k3_jr", "k3_jrb", "k3_jr3b"):
+            ms = [x["mean_frame_ms"] for u in U.values() for x in u[c_] if "mean_frame_ms" in x]
+            if ms:
+                setm(f"engMs{split.title()}{cname(c_)}", float(np.mean(ms)), "{:.0f}")
+    # full resolution (640x480) on the same test scenes
+    hr = {}
+    for f in (R / "retention_640" / "test").glob("*/*_seed*.json"):
+        j = json.loads(f.read_text()); hr.setdefault(j["cond"], {}).setdefault(j["scene"], []).append(j)
+    if hr and all(c in hr for c in ("orig", "k3", "k3_jr", "k3_jr3b", "k2_jr2b")):
+        hb = {sc: np.mean([x["heldout_final"] for x in v]) for sc, v in hr["orig"].items()}
+        for c in ("orig", "k3", "k3_jr", "k3_jr3b", "k2_jr2b"):
+            fin = {sc: np.mean([x["heldout_final"] for x in v]) for sc, v in hr[c].items()}
+            dd = np.array([fin[sc] - hb[sc] for sc in fin])
+            setm(f"engHiRes{cname(c)}Final", float(np.mean(list(fin.values()))), "{:.1f}")
+            setm(f"engHiRes{cname(c)}Gain", float(dd.mean()), "{:.2f}"); setm(f"engHiRes{cname(c)}Worst", float(dd.min()), "{:.2f}")
+            setm(f"engHiRes{cname(c)}Pos", int((dd > 0).sum()), "{:d}")
+            setm(f"engHiRes{cname(c)}Ms", float(np.mean([x["mean_frame_ms"] for v in hr[c].values() for x in v])), "{:.0f}")
+        setm("engHiResN", len(hb), "{:d}")
+    hf = {}
+    for f in (R / "retention_640" / "fresh").glob("*/*/*_seed*.json"):
+        j = json.loads(f.read_text()); hf.setdefault(j["cond"], {}).setdefault(f.parent.name, []).append(j)
+    if hf and all(c in hf for c in ("orig", "k3", "k2_jr2b", "k3_jr3b")):
+        fb = {sc: np.mean([x["heldout_final"] for x in v]) for sc, v in hf["orig"].items()}
+        for c in ("orig", "k3", "k2_jr2b", "k3_jr3b"):
+            fin = {sc: np.mean([x["heldout_final"] for x in v]) for sc, v in hf[c].items()}
+            dd = np.array([fin[sc] - fb[sc] for sc in fin])
+            setm(f"engHiResFresh{cname(c)}Gain", float(dd.mean()), "{:.2f}"); setm(f"engHiResFresh{cname(c)}Worst", float(dd.min()), "{:.2f}")
+            setm(f"engHiResFresh{cname(c)}Pos", int((dd > 0).sum()), "{:d}")
+            setm(f"engHiResFresh{cname(c)}Ms", float(np.mean([x["mean_frame_ms"] for v in hf[c].values() for x in v])), "{:.0f}")
+        setm("engHiResFreshN", len(fb), "{:d}")
     tm = {}
     for f in (R / "retention_time").glob("*/*.json"):
         j = json.loads(f.read_text()); tm.setdefault(j["cond"], []).append(j["mean_frame_ms"])
@@ -318,25 +357,27 @@ def main():
     runs = json.loads((R / "monogs_hybrid/monogs_baseline_runs.json").read_text())
     mb = {sc: {k: float(np.mean([r[k] for r in rs])) for k in ("psnr", "ate5", "ms")} | {"n": len(rs)} for sc, rs in runs.items()}
     SC = ["fr1_desk", "fr2_xyz", "fr1_xyz", "fr1_rpy", "fr2_desk", "fr3_sitting_static"]
+    spl = {sc: json.loads((R / "splatam" / f"{sc}.json").read_text()) for sc in SC}  # SplaTAM, our protocol, one run
     def hyb(sc, c):  # mean over seeds (joint replay has three seeds, the others one)
         rs = list(hy[sc][c].values())
         return {"heldout_final_psnr": float(np.mean([r["heldout_final_psnr"] for r in rs])), "ate_every5_m": float(np.mean([r["ate_every5_m"] for r in rs])),
                 "track_ms": float(np.mean([r["track_ms"] for r in rs])), "map_ms": float(np.mean([r["map_ms"] for r in rs])), "n": len(rs)}
-    L = [r"\begin{table*}[t]", r"\centering", r"\footnotesize\setlength{\tabcolsep}{3.5pt}", r"\begin{tabular}{lrrrrrrrrrr}", r"\toprule",
-         r"& \multicolumn{2}{c}{MonoGS} & \multicolumn{2}{c}{+ original mapper} & \multicolumn{2}{c}{+ ours $K{=}3$} & \multicolumn{2}{c}{+ ours $K{=}3$, replay} & \multicolumn{2}{c}{+ ours $K{=}3$, joint replay} \\",
-         r"\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}",
-         r"\textbf{Sequence} & dB & cm & dB & cm & dB & cm & dB & cm & dB & cm \\", r"\midrule"]
-    cols = ("orig", "k3", "k3_rp", "k3_jr")
-    acc = {c: [] for c in ("mono",) + cols}
+    L = [r"\begin{table*}[t]", r"\centering", r"\scriptsize\setlength{\tabcolsep}{2.5pt}", r"\begin{tabular}{lrrrrrrrrrrrrrr}", r"\toprule",
+         r"& \multicolumn{2}{c}{SplaTAM} & \multicolumn{2}{c}{MonoGS} & \multicolumn{2}{c}{+ original mapper} & \multicolumn{2}{c}{+ ours $K{=}3$} & \multicolumn{2}{c}{+ ours $K{=}3$, replay} & \multicolumn{2}{c}{+ ours $K{=}3$, joint replay} & \multicolumn{2}{c}{+ joint replay, 3 batched views} \\",
+         r"\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}\cmidrule(lr){12-13}\cmidrule(lr){14-15}",
+         r"\textbf{Sequence} & dB & cm & dB & cm & dB & cm & dB & cm & dB & cm & dB & cm & dB & cm \\", r"\midrule"]
+    cols = ("orig", "k3", "k3_rp", "k3_jr", "k3_jr3b")
+    acc = {c: [] for c in ("spl", "mono") + cols}
     for sc in SC:
-        m = mb[sc]; row = [f"{m['psnr']:.1f} & {m['ate5']:.2f}"]; acc["mono"].append((m["psnr"], m["ate5"], m["ms"]))
+        sp = spl[sc]; acc["spl"].append((sp["heldout_final_psnr_gt"], 100 * sp["ate_every5_m"], 1000 * (sp["track_frame_s"] + sp["map_frame_s"])))
+        m = mb[sc]; row = [f"{sp['heldout_final_psnr_gt']:.1f} & {100 * sp['ate_every5_m']:.2f}", f"{m['psnr']:.1f} & {m['ate5']:.2f}"]; acc["mono"].append((m["psnr"], m["ate5"], m["ms"]))
         for c in cols:
             j = hyb(sc, c); row.append(f"{j['heldout_final_psnr']:.1f} & {100 * j['ate_every5_m']:.2f}")
             acc[c].append((j["heldout_final_psnr"], 100 * j["ate_every5_m"], j["track_ms"] + j["map_ms"]))
         L.append("\\texttt{" + sc.replace("_", "\\_") + "} & " + " & ".join(row) + r" \\")
     L.append(r"\midrule")
-    L.append("mean & " + " & ".join(f"{np.mean([x[0] for x in acc[k]]):.1f} & {np.mean([x[1] for x in acc[k]]):.2f}" for k in ("mono",) + cols) + r" \\")
-    L.append("ms/frame & \\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc['mono']]):.0f}" + "} & " + " & ".join("\\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc[k]]):.0f}" + "}" for k in cols) + r" \\")
+    L.append("mean & " + " & ".join(f"{np.mean([x[0] for x in acc[k]]):.1f} & {np.mean([x[1] for x in acc[k]]):.2f}" for k in ("spl", "mono") + cols) + r" \\")
+    L.append("ms/frame & \\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc['spl']]):.0f}" + "} & \\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc['mono']]):.0f}" + "} & " + " & ".join("\\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc[k]]):.0f}" + "}" for k in cols) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}",
           r"\caption{\textbf{MonoGS's tracker with our mapper, under MonoGS's own evaluation.} First 150 frames of six TUM sequences at $640{\times}480$. MonoGS: mean of three runs (one run for \texttt{fr3\_sitting\_static}, where the repeats crashed); joint replay: mean of three seeds; other columns: one run. dB: PSNR of the final map on every fifth frame (MonoGS: those that are not keyframes; ours: all of them, none was mapped), rendered at the estimated pose. cm: Umeyama-aligned ATE RMSE over every fifth tracked frame. Per-frame time is MonoGS's total, or tracking plus mapping.}",
           r"\label{tab:hybrid}", r"\end{table*}"]
@@ -345,6 +386,12 @@ def main():
     setm("engHybMonoPsnr", mean("mono", 0)); setm("engHybMonoAte", mean("mono", 1)); setm("engHybMonoMs", mean("mono", 2), "{:.0f}")
     for c in cols:
         setm(f"engHyb{cname(c)}Psnr", mean(c, 0)); setm(f"engHyb{cname(c)}Ate", mean(c, 1)); setm(f"engHyb{cname(c)}Ms", mean(c, 2), "{:.0f}")
+    setm("engSplPsnr", mean("spl", 0)); setm("engSplAte", mean("spl", 1)); setm("engSplMs", mean("spl", 2) / 1000, "{:.1f}")
+    setm("engSplSlowdown", mean("spl", 2) / mean("k3_jr3b", 2), "{:.0f}"); setm("engSplGapThreeB", mean("k3_jr3b", 0) - mean("spl", 0), "{:.1f}")
+    setm("engSplVsMono", mean("spl", 0) - mean("mono", 0), "{:.1f}")
+    setm("engSplGauss", float(np.mean([spl[sc]["N_final"] for sc in SC])) / 1000, "{:.0f}")
+    setm("engSplBetterScenes", int(sum(acc["k3_jr3b"][i][0] > acc["spl"][i][0] + 0.5 for i in range(len(SC)))), "{:d}")
+    setm("engSplWorseScenes", int(sum(acc["k3_jr3b"][i][0] < acc["spl"][i][0] - 0.5 for i in range(len(SC)))), "{:d}")
     setm("engHybSpeedup", mean("mono", 2) / mean("k3_jr", 2), "{:.1f}")
     setm("engHybGapKThreeJr", mean("k3_jr", 0) - mean("mono", 0), "{:.1f}")
     setm("engHybGapAbs", abs(mean("k3_jr", 0) - mean("mono", 0)), "{:.1f}")
@@ -357,7 +404,25 @@ def main():
     setm("engHybMonoRangeMax", max(max(r["psnr"] for r in rs) - min(r["psnr"] for r in rs) for rs in runs.values()), "{:.1f}")
     setm("engHybOursRangeMax", max(max(r["heldout_final_psnr"] for r in hy[sc]["k3_jr"].values()) - min(r["heldout_final_psnr"] for r in hy[sc]["k3_jr"].values()) for sc in SC), "{:.1f}")
     setm("engHybClearScenes", int(sum(abs(acc["k3_jr"][i][0] - acc["mono"][i][0]) > max(max(r["psnr"] for r in runs[SC[i]]) - min(r["psnr"] for r in runs[SC[i]]), max(r["heldout_final_psnr"] for r in hy[SC[i]]["k3_jr"].values()) - min(r["heldout_final_psnr"] for r in hy[SC[i]]["k3_jr"].values())) for i in range(len(SC)))), "{:d}")
+    d3 = [acc["k3_jr3b"][i][0] - acc["mono"][i][0] for i in range(len(SC))]
+    setm("engHybGapThreeB", mean("k3_jr3b", 0) - mean("mono", 0), "{:.1f}"); setm("engHybMedianGapThreeB", float(np.median(d3)), "{:.1f}")
+    setm("engHybSpeedupThreeB", mean("mono", 2) / mean("k3_jr3b", 2), "{:.1f}"); setm("engHybAteDiffThreeB", mean("k3_jr3b", 1) - mean("mono", 1), "{:.2f}")
+    setm("engHybBetterThreeB", int(sum(x > 0.5 for x in d3)), "{:d}"); setm("engHybEqualThreeB", int(sum(abs(x) <= 0.5 for x in d3)), "{:d}")
+    setm("engHybWorseThreeB", int(sum(x < -0.5 for x in d3)), "{:d}"); setm("engHybWorstGapThreeB", float(min(d3)), "{:.1f}")
     setm("engHybReplayGain", mean("k3_jr", 0) - mean("k3", 0), "{:.1f}")
+    # ---- 600-frame prefixes (results/monogs_full): original mapper vs three-view batched joint replay, MonoGS tracker
+    fl = {}
+    for f in (R / "monogs_full").glob("*_seed*.json"):
+        j = json.loads(f.read_text()); fl.setdefault(j["scene"], {})[j["cond"]] = j
+    if fl:
+        fs = sorted(fl); g = [fl[x]["k3_jr3b"]["heldout_final_psnr"] - fl[x]["orig"]["heldout_final_psnr"] for x in fs]
+        setm("engFullScenes", len(fs), "{:d}"); setm("engFullFrames", float(np.mean([fl[x]["orig"]["n_frames"] for x in fs])), "{:.0f}")
+        setm("engFullOrigPsnr", float(np.mean([fl[x]["orig"]["heldout_final_psnr"] for x in fs]))); setm("engFullJrPsnr", float(np.mean([fl[x]["k3_jr3b"]["heldout_final_psnr"] for x in fs])))
+        setm("engFullGainMean", float(np.mean(g)), "{:.1f}"); setm("engFullGainMin", float(min(g)), "{:.1f}"); setm("engFullGainMax", float(max(g)), "{:.1f}")
+        setm("engFullOrigAte", 100 * float(np.mean([fl[x]["orig"]["ate_every5_m"] for x in fs]))); setm("engFullJrAte", 100 * float(np.mean([fl[x]["k3_jr3b"]["ate_every5_m"] for x in fs])))
+        setm("engFullOrigMs", float(np.mean([fl[x]["orig"]["track_ms"] + fl[x]["orig"]["map_ms"] for x in fs])), "{:.0f}")
+        setm("engFullJrMs", float(np.mean([fl[x]["k3_jr3b"]["track_ms"] + fl[x]["k3_jr3b"]["map_ms"] for x in fs])), "{:.0f}")
+        setm("engFullNMax", float(max(fl[x][c]["N_final"] for x in fs for c in fl[x])) / 1000, "{:.0f}")
 
     # ---- Pareto figure
     import matplotlib

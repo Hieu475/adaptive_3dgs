@@ -47,6 +47,16 @@ CONDS = {
     "k3_jr_div": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 2, "evict": "diverse"}}),
     "k3_jr_far8": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 2, "far": 8}}),
     "k3_jr_far16": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 2, "far": 16}}),
+    "k3_jrb": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 2, "batched": True}}),
+    "k3_jr3b": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 3, "batched": True}}),
+    "k3_jr3": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 3}}),
+    "k3_jr4b": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 4, "batched": True}}),
+    "k3_jr6b": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 6, "batched": True}}),
+    "k2_jr1b": ("tts", {"T_ms": 1.0, "n_min": 2, "n_max": 2, "n_init": 2}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 1, "batched": True}}),
+    "k2_jr2b": ("tts", {"T_ms": 1.0, "n_min": 2, "n_max": 2, "n_init": 2}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 2, "batched": True}}),
+    "k2_jr3b": ("tts", {"T_ms": 1.0, "n_min": 2, "n_max": 2, "n_init": 2}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 3, "batched": True}}),
+    "k3_jr1b": ("tts", {"T_ms": 1.0, "n_min": 3, "n_max": 3, "n_init": 3}, {"replay": {"every": 1, "size": 32, "stride": 2, "joint": 1, "batched": True}}),
+    "k2": ("tts", {"T_ms": 1.0, "n_min": 2, "n_max": 2, "n_init": 2}, {}),
     "k10_rp": ("tts", {"T_ms": 1.0, "n_min": 10, "n_max": 10, "n_init": 10}, {"replay": {"every": 3, "size": 32, "stride": 2}}),
 }
 
@@ -75,11 +85,13 @@ def main():
     ap.add_argument("--set", nargs="*", default=[], help="training overrides, e.g. replay.every=3 replay.size=8")
     ap.add_argument("--cfg", nargs="*", default=[], help="overrides relative to the whole config, e.g. densification.disable_pruning=1")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--H", type=int, default=240)
+    ap.add_argument("--W", type=int, default=320)
     ap.add_argument("--out_dir", type=Path, default=ROOT / "results" / "retention")
     a = ap.parse_args()
     torch.cuda.set_per_process_memory_fraction(0.70, 0)
     for sc in a.scenes:
-        frames, intr = load_benchmark_sequence(scene_name=sc, n_frames=a.offset + a.n_frames + 1, H=240, W=320, device="cuda")
+        frames, intr = load_benchmark_sequence(scene_name=sc, n_frames=a.offset + a.n_frames + 1, H=a.H, W=a.W, device="cuda")
         frames = frames[a.offset:]
         n = len(frames)
         for seed in a.seeds:
