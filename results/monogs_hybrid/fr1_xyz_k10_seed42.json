@@ -1,0 +1,16 @@
+{
+ "scene": "fr1_xyz",
+ "cond": "k10",
+ "seed": 42,
+ "n_frames": 150,
+ "track_iters": 100,
+ "ate_all_m": 0.018181210424773133,
+ "ate_every5_m": 0.018236883863768406,
+ "mapped_psnr": 32.28815061251323,
+ "heldout_psnr": 23.387907620134026,
+ "heldout_final_psnr": 14.642607656018487,
+ "track_ms": 673.8895546381625,
+ "map_ms": 122.86959496469726,
+ "N_final": 126198,
+ "n_heldout": 29
+}

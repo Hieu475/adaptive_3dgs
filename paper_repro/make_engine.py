@@ -129,8 +129,9 @@ def main():
     mean = lambda c, s, i: float(np.mean([x[i] for x in h[c][s]]))
     L = [r"\begin{table}[t]", r"\centering", r"\footnotesize\setlength{\tabcolsep}{3pt}", r"\begin{tabular}{llrrrr}", r"\toprule",
          r"& & " + " & ".join({"tum_fr2_xyz": "fr2", "tum_fr1_xyz": "fr1", "replica_office0": "off0", "replica_office1": "off1"}[s] for s in SCEN4) + r" \\", r"\midrule",
-         "original & mapped / held-out & " + " & ".join(f"{mean('error_off', s, 0):.1f} / {mean('error_off', s, 1):.1f}" for s in SCEN4) + r" \\", r"\midrule"]
-    for lab, c in (("$K{=}3$", "fixK3"), ("$K{=}10$", "fixK10"), ("TT-S+VGG, $T{=}75$", "tts_vgg_T75")):
+         "original & mapped & " + " & ".join(f"{mean('error_off', s, 0):.1f}" for s in SCEN4) + r" \\",
+         " & held-out & " + " & ".join(f"{mean('error_off', s, 1):.1f}" for s in SCEN4) + r" \\", r"\midrule"]
+    for lab, c in (("$K{=}3$", "fixK3"), ("$K{=}10$", "fixK10"), ("TTS, $T{=}75$", "tts_vgg_T75")):
         L.append(f"{lab} & $\\Delta$ mapped & " + " & ".join(sgn(mean(c, s, 0) - mean('error_off', s, 0), 1) for s in SCEN4) + r" \\")
         L.append(" & $\\Delta$ held-out & " + " & ".join(sgn(mean(c, s, 1) - mean('error_off', s, 1), 1) for s in SCEN4) + r" \\")
         for s in SCEN4:
@@ -243,6 +244,120 @@ def main():
     setm("engClosedDPsnrMin", min(d_p), "{:.1f}"); setm("engClosedDPsnrMax", max(d_p), "{:.1f}")
     setm("engClosedDAteMin", min(d_a), "{:.1f}"); setm("engClosedDAteMax", max(d_a), "{:.1f}")
     setm("engClosedAteWorse", int(sum(x > 0 for x in d_a)), "{:d}")
+
+    # ---- retention: final-map PSNR on frames that were never mapped (and early mapped frames)
+    def load_ret(split):
+        u = {}
+        for f in (R / "retention" / split).glob("**/*_seed*.json"):
+            j = json.loads(f.read_text()); u.setdefault(j["scene"] + ("@" + str(f.parent.parent.name) if split == "fresh" else ""), {}).setdefault(j["cond"], []).append(j)
+        return u
+    RC = ["orig", "k3", "k3_rp", "k3_jr", "k10", "k10_rp"]
+    RL = {"orig": "original system", "k3": "$K{=}3$ steps", "k3_rp": "$K{=}3$ + replay", "k3_jr": "$K{=}3$ + joint replay", "k10": "$K{=}10$ steps", "k10_rp": "$K{=}10$ + replay"}
+    L = [r"\begin{table}[t]", r"\centering", r"\footnotesize\setlength{\tabcolsep}{3pt}", r"\begin{tabular}{lrrrrrr}", r"\toprule",
+         r"& \multicolumn{3}{c}{11 test scenes} & \multicolumn{3}{c}{5 fresh windows} \\", r"\cmidrule(lr){2-4}\cmidrule(lr){5-7}",
+         r"\textbf{Method} & next & final & early & next & final & early \\", r"\midrule"]
+    RET = {}
+    for split in ("test", "fresh"):
+        U = {k: v for k, v in load_ret(split).items() if all(c in v for c in RC)}
+        RET[split] = U
+    for c in RC:
+        cells = []
+        for split in ("test", "fresh"):
+            U = RET[split]
+            for m in ("heldout_causal", "heldout_final", "mapped_early_final"):
+                v = float(np.mean([np.mean([x[m] for x in u[c]]) for u in U.values()]))
+                cells.append(f"{v:.1f}")
+                setm(f"engKeep{split.title()}{cname(c)}{cname(m)}", v, "{:.2f}")
+        L.append(RL[c] + " & " + " & ".join(cells) + r" \\")
+        if c in ("orig", "k3_rp"):
+            L.append(r"\midrule")
+    L += [r"\bottomrule", r"\end{tabular}",
+          r"\caption{\textbf{Keeping earlier views.} Mean PSNR (dB) with ground-truth poses; frames with index divisible by 5 are never mapped. next: those frames when they arrive; final: the final map on those frames; early: the final map on mapped frames of the first third of the sequence. Two seeds. Replay: every third step uses a stored past frame. Joint replay: steps 2 and 3 optimize the current frame together with two stored past frames.}",
+          r"\label{tab:keep}", r"\end{table}"]
+    (OUT / "tab_engine_retention.tex").write_text("\n".join(L) + "\n")
+    for split in ("test", "fresh"):
+        U = RET[split]
+        for a_, b_ in (("k3_rp", "k3"), ("k3_rp", "orig"), ("k10_rp", "k10"), ("k10_rp", "orig"), ("k3", "orig"), ("k10", "orig"), ("k3_jr", "orig"), ("k3_jr", "k3_rp"), ("k3_jr", "k3")):
+            d = np.array([np.mean([x["heldout_final"] for x in u[a_]]) - np.mean([x["heldout_final"] for x in u[b_]]) for u in U.values()])
+            base = f"engKeepD{split.title()}{cname(a_)}Minus{cname(b_)}"
+            setm(base + "Mean", float(d.mean()), "{:.2f}"); setm(base + "Worst", float(d.min()), "{:.2f}"); setm(base + "Pos", int((d > 0).sum()), "{:d}")
+        setm(f"engKeep{split.title()}N", len(U), "{:d}")
+    tm = {}
+    for f in (R / "retention_time").glob("*/*.json"):
+        j = json.loads(f.read_text()); tm.setdefault(j["cond"], []).append(j["mean_frame_ms"])
+    for c_ in ("orig", "k3", "k3_rp", "k3_jr", "k10", "k10_rp"):
+        setm("engMs" + cname(c_), float(np.mean(tm[c_])), "{:.0f}")
+    setm("engReplayTimeOverheadKThree", float(100 * (np.mean(tm["k3_rp"]) / np.mean(tm["k3"]) - 1)), "{:.0f}")
+    setm("engReplayTimeOverheadKTen", float(100 * (np.mean(tm["k10_rp"]) / np.mean(tm["k10"]) - 1)), "{:.0f}")
+
+    # ---- replay design on the development scenes (final-map retention, GT poses, one seed)
+    DEVR = ["tum_fr1_desk", "tum_fr3_structure_texture_near", "replica_room1", "replica_office2"]
+    dr = {}
+    for f in (R / "retention_dev").glob("*/*_seed42.json"):
+        j = json.loads(f.read_text()); dr.setdefault(j["cond"], {})[j["scene"]] = j
+    for c in ("orig", "k3", "k3_rp3", "k3_r2", "k3_r4", "k3_s16", "k3_s64", "k3_t1", "k3_t3", "k3_noprune", "k3_rp_noprune", "k3_pe",
+              "k10", "k10_rp3", "k10_e2", "k10_e5", "k10_pe"):
+        if c in dr and all(s_ in dr[c] for s_ in DEVR):
+            setm("engDevRet" + cname(c) + "Final", float(np.mean([dr[c][s_]["heldout_final"] for s_ in DEVR])), "{:.2f}")
+            setm("engDevRet" + cname(c) + "Next", float(np.mean([dr[c][s_]["heldout_causal"] for s_ in DEVR])), "{:.2f}")
+
+    # ---- joint-replay design curve on the development scenes (equal measured time)
+    d2 = {}
+    for f in (R / "retention_dev2").glob("*/*_seed42.json"):
+        j = json.loads(f.read_text()); d2.setdefault(j["cond"], {})[j["scene"]] = j
+    for alias, c in (("SeqThree", "k3_rp"), ("SeqFive", "k5_rp"), ("SeqSix", "k6_rp"), ("SeqEight", "k8_rp"), ("JointTwoThree", "k2_jt_e1j3"),
+                     ("JointThreeTwo", "k3_jt_e1j2"), ("JointThreeFive", "k3_jt_e1j5")):
+        if c in d2 and all(s_ in d2[c] for s_ in DEVR):
+            setm(f"engJr{alias}Final", float(np.mean([d2[c][s_]["heldout_final"] for s_ in DEVR])), "{:.1f}")
+            setm(f"engJr{alias}Ms", float(np.mean([d2[c][s_]["mean_frame_ms"] for s_ in DEVR])), "{:.0f}")
+
+    # ---- MonoGS tracker + our mapper (hybrid) versus original MonoGS, MonoGS' own protocol
+    hy = {}
+    for f in (R / "monogs_hybrid").glob("*_seed*.json"):
+        j = json.loads(f.read_text()); hy.setdefault(j["scene"], {}).setdefault(j["cond"], {})[j["seed"]] = j
+    runs = json.loads((R / "monogs_hybrid/monogs_baseline_runs.json").read_text())
+    mb = {sc: {k: float(np.mean([r[k] for r in rs])) for k in ("psnr", "ate5", "ms")} | {"n": len(rs)} for sc, rs in runs.items()}
+    SC = ["fr1_desk", "fr2_xyz", "fr1_xyz", "fr1_rpy", "fr2_desk", "fr3_sitting_static"]
+    def hyb(sc, c):  # mean over seeds (joint replay has three seeds, the others one)
+        rs = list(hy[sc][c].values())
+        return {"heldout_final_psnr": float(np.mean([r["heldout_final_psnr"] for r in rs])), "ate_every5_m": float(np.mean([r["ate_every5_m"] for r in rs])),
+                "track_ms": float(np.mean([r["track_ms"] for r in rs])), "map_ms": float(np.mean([r["map_ms"] for r in rs])), "n": len(rs)}
+    L = [r"\begin{table*}[t]", r"\centering", r"\footnotesize\setlength{\tabcolsep}{3.5pt}", r"\begin{tabular}{lrrrrrrrrrr}", r"\toprule",
+         r"& \multicolumn{2}{c}{MonoGS} & \multicolumn{2}{c}{+ original mapper} & \multicolumn{2}{c}{+ ours $K{=}3$} & \multicolumn{2}{c}{+ ours $K{=}3$, replay} & \multicolumn{2}{c}{+ ours $K{=}3$, joint replay} \\",
+         r"\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}",
+         r"\textbf{Sequence} & dB & cm & dB & cm & dB & cm & dB & cm & dB & cm \\", r"\midrule"]
+    cols = ("orig", "k3", "k3_rp", "k3_jr")
+    acc = {c: [] for c in ("mono",) + cols}
+    for sc in SC:
+        m = mb[sc]; row = [f"{m['psnr']:.1f} & {m['ate5']:.2f}"]; acc["mono"].append((m["psnr"], m["ate5"], m["ms"]))
+        for c in cols:
+            j = hyb(sc, c); row.append(f"{j['heldout_final_psnr']:.1f} & {100 * j['ate_every5_m']:.2f}")
+            acc[c].append((j["heldout_final_psnr"], 100 * j["ate_every5_m"], j["track_ms"] + j["map_ms"]))
+        L.append("\\texttt{" + sc.replace("_", "\\_") + "} & " + " & ".join(row) + r" \\")
+    L.append(r"\midrule")
+    L.append("mean & " + " & ".join(f"{np.mean([x[0] for x in acc[k]]):.1f} & {np.mean([x[1] for x in acc[k]]):.2f}" for k in ("mono",) + cols) + r" \\")
+    L.append("ms/frame & \\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc['mono']]):.0f}" + "} & " + " & ".join("\\multicolumn{2}{c}{" + f"{np.mean([x[2] for x in acc[k]]):.0f}" + "}" for k in cols) + r" \\")
+    L += [r"\bottomrule", r"\end{tabular}",
+          r"\caption{\textbf{MonoGS's tracker with our mapper, under MonoGS's own evaluation.} First 150 frames of six TUM sequences at $640{\times}480$. MonoGS: mean of three runs (one run for \texttt{fr3\_sitting\_static}, where the repeats crashed); joint replay: mean of three seeds; other columns: one run. dB: PSNR of the final map on every fifth frame (MonoGS: those that are not keyframes; ours: all of them, none was mapped), rendered at the estimated pose. cm: Umeyama-aligned ATE RMSE over every fifth tracked frame. Per-frame time is MonoGS's total, or tracking plus mapping.}",
+          r"\label{tab:hybrid}", r"\end{table*}"]
+    (OUT / "tab_engine_hybrid.tex").write_text("\n".join(L) + "\n")
+    mean = lambda k, i: float(np.mean([x[i] for x in acc[k]]))
+    setm("engHybMonoPsnr", mean("mono", 0)); setm("engHybMonoAte", mean("mono", 1)); setm("engHybMonoMs", mean("mono", 2), "{:.0f}")
+    for c in cols:
+        setm(f"engHyb{cname(c)}Psnr", mean(c, 0)); setm(f"engHyb{cname(c)}Ate", mean(c, 1)); setm(f"engHyb{cname(c)}Ms", mean(c, 2), "{:.0f}")
+    setm("engHybSpeedup", mean("mono", 2) / mean("k3_jr", 2), "{:.1f}")
+    setm("engHybGapKThreeJr", mean("k3_jr", 0) - mean("mono", 0), "{:.1f}")
+    setm("engHybGapAbs", abs(mean("k3_jr", 0) - mean("mono", 0)), "{:.1f}")
+    d = [acc["k3_jr"][i][0] - acc["mono"][i][0] for i in range(len(SC))]
+    setm("engHybBetterScenes", int(sum(x > 0.5 for x in d)), "{:d}"); setm("engHybWorstScenes", int(sum(x < -0.5 for x in d)), "{:d}")
+    setm("engHybEqualScenes", int(sum(abs(x) <= 0.5 for x in d)), "{:d}"); setm("engHybScenes", len(SC), "{:d}")
+    setm("engHybWorstGap", min(d), "{:.1f}"); setm("engHybBestGap", max(d), "{:.1f}"); setm("engHybMedianGap", float(np.median(d)), "{:.1f}")
+    setm("engHybAteDiff", mean("k3_jr", 1) - mean("mono", 1), "{:.2f}")
+    setm("engHybMonoRpyPsnr", mb["fr1_rpy"]["psnr"], "{:.1f}")
+    setm("engHybMonoRangeMax", max(max(r["psnr"] for r in rs) - min(r["psnr"] for r in rs) for rs in runs.values()), "{:.1f}")
+    setm("engHybOursRangeMax", max(max(r["heldout_final_psnr"] for r in hy[sc]["k3_jr"].values()) - min(r["heldout_final_psnr"] for r in hy[sc]["k3_jr"].values()) for sc in SC), "{:.1f}")
+    setm("engHybClearScenes", int(sum(abs(acc["k3_jr"][i][0] - acc["mono"][i][0]) > max(max(r["psnr"] for r in runs[SC[i]]) - min(r["psnr"] for r in runs[SC[i]]), max(r["heldout_final_psnr"] for r in hy[SC[i]]["k3_jr"].values()) - min(r["heldout_final_psnr"] for r in hy[SC[i]]["k3_jr"].values())) for i in range(len(SC)))), "{:d}")
+    setm("engHybReplayGain", mean("k3_jr", 0) - mean("k3", 0), "{:.1f}")
 
     # ---- Pareto figure
     import matplotlib

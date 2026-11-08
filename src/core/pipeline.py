@@ -330,6 +330,9 @@ class OnlineReconstructionPipeline:
             {'params': [self.gaussian_model._normals], 'lr': lr.get('position', 1.6e-4)},
         ]
         self.optimizer = SelectiveAdam(params, betas=tuple(self.config.get('training', {}).get('adam_betas', (0.9, 0.999))), fused=bool(self.config.get('training', {}).get('fused_adam', False)))
+        _c = self.config.get('training', {}).get('consolidation')
+        if _c:
+            self.optimizer.cons_beta = float(_c.get('beta', 0.0)); self.optimizer.cons_decay = float(_c.get('decay', 1.0))
     
     def _reregister_optimizer_params(self):
         """Re-register model parameters with the optimizer after compaction.
@@ -526,6 +529,49 @@ class OnlineReconstructionPipeline:
         
         print(f"[Init] Created {self.gaussian_model.num_gaussians} Gaussians from first frame (refine_steps={init_refine_steps})")
     
+    def _draw_replay(self, rp):
+        """Draw one stored frame. Default: uniform over the reservoir. With rp['near'] = m: uniformly among the m
+        stored frames whose camera is closest to the current one (a keyframe window by pose proximity)."""
+        buf = self._replay_buf
+        fm = int(rp.get('far', 0))
+        if fm and len(buf) > fm:
+            c = self.current_pose.detach()
+            d = torch.stack([torch.linalg.norm(k[2][:3, 3] - c[:3, 3]) + 0.5 * torch.linalg.norm(k[2][:3, :3] - c[:3, :3])
+                             for k in buf])
+            idx = torch.topk(d, fm, largest=True).indices
+            return self._decompress_replay(buf[int(idx[int(self._replay_rng.integers(fm))])])
+        m = int(rp.get('near', 0))
+        if m and len(buf) > m:
+            c = self.current_pose.detach()
+            d = torch.stack([torch.linalg.norm(k[2][:3, 3] - c[:3, 3]) + 0.5 * torch.linalg.norm(k[2][:3, :3] - c[:3, :3])
+                             for k in buf])
+            idx = torch.topk(d, m, largest=False).indices
+            return self._decompress_replay(buf[int(idx[int(self._replay_rng.integers(m))])])
+        return self._decompress_replay(buf[int(self._replay_rng.integers(len(buf)))])
+
+    def _compress_replay(self, rgb, depth, pose, rp):
+        """Store a replay frame at reduced size: rgb as uint8 and depth as fp16 at `scale` of the resolution."""
+        sc = float(rp.get('scale', 1.0))
+        if sc >= 1.0 and not rp.get('uint8'):
+            return (rgb, depth, pose)
+        H, W = depth.shape
+        h, w = max(1, int(round(H * sc))), max(1, int(round(W * sc)))
+        if (h, w) != (H, W):
+            rgb = torch.nn.functional.interpolate(rgb.permute(2, 0, 1)[None], size=(h, w), mode='area')[0].permute(1, 2, 0)
+            depth = depth[::max(1, H // h), ::max(1, W // w)][:h, :w]
+        return ((rgb.clamp(0, 1) * 255).round().to(torch.uint8), depth.half(), pose, (H, W))
+
+    def _decompress_replay(self, item):
+        if len(item) == 3:
+            return item
+        rgb, depth, pose, (H, W) = item
+        rgb = rgb.float() / 255.0
+        depth = depth.float()
+        if depth.shape != (H, W):
+            rgb = torch.nn.functional.interpolate(rgb.permute(2, 0, 1)[None], size=(H, W), mode='bilinear', align_corners=False)[0].permute(1, 2, 0)
+            depth = torch.nn.functional.interpolate(depth[None, None], size=(H, W), mode='nearest')[0, 0]
+        return (rgb, depth, pose)
+
     def process_frame(
         self,
         rgb: torch.Tensor,
@@ -554,6 +600,10 @@ class OnlineReconstructionPipeline:
             raise RuntimeError("Pipeline not initialized. Call initialize() first.")
 
         frame_start = time.time()
+        if not hasattr(self, '_replay_buf'):
+            import numpy as _np
+            self._replay_buf, self._replay_seen = [], 0
+            self._replay_rng = _np.random.default_rng(int(self.config.get('seed', 0)))
         if self._repro_trace_enabled:
             self._repro_trace = []
         rgb = rgb.to(self.device)
@@ -1635,31 +1685,62 @@ class OnlineReconstructionPipeline:
                 if sync_stage_timing and str(self.device).startswith('cuda') and torch.cuda.is_available():
                     forward_event_start = torch.cuda.Event(enable_timing=True)
                     forward_event_start.record()
-                active_subset = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=self.current_pose)
+                # Keyframe replay (optional): every `every`-th step optimizes a frame drawn from a reservoir of
+                # past mapped frames instead of the current one, to keep earlier views fitted. Only used when
+                # every Gaussian is active, so no cached background is involved.
+                rp = self.config.get('training', {}).get('replay')
+                replay_kf = None
+                if (rp and step_i > 0 and (step_i + 1) % int(rp.get('every', 3)) == 0 and self._replay_buf
+                        and bool(step_mask[:n_gaussians].all())):
+                    replay_kf = self._draw_replay(rp)
+                joint_kf = None
+                if replay_kf is not None and rp.get('joint'):
+                    # joint multi-view step: the current frame and `joint` replayed frames share one loss and one update
+                    joint_kf = [replay_kf] + [self._draw_replay(rp) for _ in range(int(rp.get('joint', 1)) - 1)]
+                    replay_kf = None
+                tgt_rgb, tgt_depth, tgt_pose = (replay_kf if replay_kf is not None else (rgb, depth, self.current_pose))
+                active_subset = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=tgt_pose)
                 
-                composite_opt = self.bg_cache.composite_with_active(
-                    active_subset=active_subset,
-                    extrinsics=self.current_pose,
-                    intrinsics=self.intrinsics,
-                    image_width=W,
-                    image_height=H,
-                    tile_size=self.config['rendering']['tile_size'],
-                    backend=renderer_backend,
-                )
+                if replay_kf is not None:
+                    composite_opt = rasterize_scene(
+                        means3D=active_subset['means3D'], cov3D=active_subset['cov3D'],
+                        colors=active_subset['colors'], opacities=active_subset['opacities'],
+                        extrinsics=tgt_pose, intrinsics=self.intrinsics, image_width=W, image_height=H,
+                        tile_size=self.config['rendering']['tile_size'], backend=renderer_backend)
+                else:
+                    composite_opt = self.bg_cache.composite_with_active(
+                        active_subset=active_subset,
+                        extrinsics=self.current_pose,
+                        intrinsics=self.intrinsics,
+                        image_width=W,
+                        image_height=H,
+                        tile_size=self.config['rendering']['tile_size'],
+                        backend=renderer_backend,
+                    )
                 
                 rendered_opt_color = composite_opt['color']
                 rendered_opt_depth = composite_opt['depth']
                 depth_valid_mask = (
                     (composite_opt['alpha'] >= alpha_threshold)
-                    & torch.isfinite(depth) & (depth > 0)
+                    & torch.isfinite(tgt_depth) & (tgt_depth > 0)
                 )
                 
                 losses = total_loss(
-                    rendered_opt_color, rgb,
-                    rendered_opt_depth, depth,
+                    rendered_opt_color, tgt_rgb,
+                    rendered_opt_depth, tgt_depth,
                     weights,
                     depth_valid_mask=depth_valid_mask,
                 )
+                if joint_kf is not None:
+                    for kf in joint_kf:
+                        sub2 = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=kf[2])
+                        r2 = rasterize_scene(
+                            means3D=sub2['means3D'], cov3D=sub2['cov3D'], colors=sub2['colors'], opacities=sub2['opacities'],
+                            extrinsics=kf[2], intrinsics=self.intrinsics, image_width=W, image_height=H,
+                            tile_size=self.config['rendering']['tile_size'], backend=renderer_backend)
+                        l2 = total_loss(r2['color'], kf[0], r2['depth'], kf[1], weights,
+                                        depth_valid_mask=(r2['alpha'] >= alpha_threshold) & torch.isfinite(kf[1]) & (kf[1] > 0))
+                        losses['total'] = losses['total'] + l2['total']
                 if forward_event_start is not None:
                     forward_event_end = torch.cuda.Event(enable_timing=True)
                     forward_event_end.record()
@@ -1703,7 +1784,27 @@ class OnlineReconstructionPipeline:
                         (backward_event_start, backward_event_end))
                     
             self.optimizer.lr_scale = 1.0
+            self.optimizer.end_frame()
             opt_loss_val = losses['total'].item()
+            rp_cfg = self.config.get('training', {}).get('replay')
+            if rp_cfg and self.frame_count % int(rp_cfg.get('stride', 2)) == 0:
+                item = self._compress_replay(rgb.detach(), depth.detach(), self.current_pose.detach().clone(), rp_cfg)
+                self._replay_seen += 1
+                size = int(rp_cfg.get('size', 32))
+                if len(self._replay_buf) < size:
+                    self._replay_buf.append(item)
+                elif rp_cfg.get('evict') == 'diverse':
+                    # coreset-style buffer: drop the stored frame whose camera is closest to another stored one
+                    allp = self._replay_buf + [item]
+                    P = torch.stack([torch.cat([k[2][:3, 3], 0.5 * k[2][:3, :3].reshape(-1)]) for k in allp])
+                    D = torch.cdist(P, P) + torch.eye(len(allp), device=P.device) * 1e9
+                    j = int(D.min(dim=1).values.argmin())
+                    if j < size:  # j == size means the new frame itself is the most redundant: do not store it
+                        self._replay_buf[j] = item
+                else:  # reservoir sampling keeps a uniform sample of the whole history
+                    j = int(self._replay_rng.integers(self._replay_seen))
+                    if j < size:
+                        self._replay_buf[j] = item
             opt_time = time.time() - opt_start
 
         self._trace_stage('post_optimization', {

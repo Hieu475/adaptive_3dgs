@@ -1,0 +1,16 @@
+{
+ "scene": "fr1_desk",
+ "cond": "orig",
+ "seed": 42,
+ "n_frames": 150,
+ "track_iters": 100,
+ "ate_all_m": 0.01621209673518361,
+ "ate_every5_m": 0.015729697401934493,
+ "mapped_psnr": 18.2425076007843,
+ "heldout_psnr": 17.16047004173542,
+ "heldout_final_psnr": 13.873222548386146,
+ "track_ms": 747.7195980876994,
+ "map_ms": 64.63614149052718,
+ "N_final": 107928,
+ "n_heldout": 29
+}

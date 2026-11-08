@@ -1,0 +1,16 @@
+{
+ "scene": "fr2_xyz",
+ "cond": "orig",
+ "seed": 42,
+ "n_frames": 150,
+ "track_iters": 100,
+ "ate_all_m": 0.005758637523712845,
+ "ate_every5_m": 0.00586664784436854,
+ "mapped_psnr": 24.669147992134093,
+ "heldout_psnr": 23.80034749261264,
+ "heldout_final_psnr": 15.559846779395794,
+ "track_ms": 412.6248888057288,
+ "map_ms": 59.01735102630458,
+ "N_final": 78446,
+ "n_heldout": 29
+}
