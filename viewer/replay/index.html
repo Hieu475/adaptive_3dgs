@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mapping Replay</title>
+<style>
+:root{--bg:#f6f6f4;--card:#fff;--ink:#1b1c1e;--mut:#6b6f76;--line:#dcdcd6;--acc:#0b6bcb;--gt:#9a9a94;--ok:#1a8f4c;--warn:#c46a00;--stage:#101114;--b:#12908a}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#121315;--card:#1b1c1f;--ink:#ececea;--mut:#9a9da3;--line:#2e3036;--acc:#5aa9ff;--gt:#6d6f75;--ok:#4cc27f;--warn:#f0a040;--stage:#0a0a0c;--b:#4ed0bf}}
+:root[data-theme=dark]{--bg:#121315;--card:#1b1c1f;--ink:#ececea;--mut:#9a9da3;--line:#2e3036;--acc:#5aa9ff;--gt:#6d6f75;--ok:#4cc27f;--warn:#f0a040;--stage:#0a0a0c;--b:#4ed0bf}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:baseline;padding:14px 16px 6px}
+h1{font-size:18px;margin:0;font-weight:650}
+header .sub{color:var(--mut)}
+select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+button:hover,select:hover{border-color:var(--acc)}
+button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:12px;padding:8px 16px}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+#stage{position:relative;aspect-ratio:4/3;background:var(--stage);touch-action:none}
+#gl{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab}
+#gl:active{cursor:grabbing}
+.hud{position:absolute;left:10px;top:10px;color:#e8e8e6;font-size:12px;background:rgba(0,0,0,.45);padding:4px 8px;border-radius:6px;pointer-events:none}
+.tools{position:absolute;right:10px;top:10px;display:flex;gap:6px}
+.tools button{background:rgba(20,20,24,.7);color:#eee;border-color:rgba(255,255,255,.18);padding:3px 9px;font-size:12px}
+.tools button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.legend{position:absolute;left:10px;bottom:10px;color:#ddd;font-size:11px;background:rgba(0,0,0,.45);padding:4px 8px;border-radius:6px;pointer-events:none;display:flex;gap:12px}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
+#loading{position:absolute;inset:0;display:grid;place-items:center;color:#ccc;background:rgba(0,0,0,.35);pointer-events:none}
+#loading[hidden]{display:none}
+.pair{display:grid;grid-template-columns:repeat(var(--cols,2),1fr);gap:1px;background:var(--line)}
+.pair figure{margin:0;position:relative;background:#000}
+.pair img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
+.pair figcaption{position:absolute;left:6px;top:6px;font-size:11px;color:#fff;background:rgba(0,0,0,.5);padding:1px 6px;border-radius:4px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line)}
+.stats div{background:var(--card);padding:8px 10px}
+.stats b{display:block;font-size:16px;font-variant-numeric:tabular-nums}
+.stats span{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:baseline}
+.badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.badge.held{border-color:var(--warn);color:var(--warn)}
+.badge.map{border-color:var(--ok);color:var(--ok)}
+#chartwrap{padding:8px 10px 6px}
+#chart{width:100%;height:150px;display:block;cursor:pointer}
+.note{color:var(--mut);font-size:12px;padding:0 10px 10px}
+footer.ctl{display:flex;align-items:center;gap:10px;padding:6px 16px 16px}
+footer.ctl input[type=range]{flex:1;accent-color:var(--acc)}
+#fnum{font-variant-numeric:tabular-nums;min-width:120px;text-align:right}
+</style>
+</head>
+<body>
+<header>
+  <h1>Mapping Replay</h1>
+  <select id="run" aria-label="Run"></select>
+  <label class="sub">compare with <select id="cmp"></select></label>
+  <span class="sub" id="summary"></span>
+</header>
+<main>
+  <div class="card">
+    <div id="stage">
+      <canvas id="gl"></canvas>
+      <div class="hud" id="hud"></div>
+      <div class="tools">
+        <button id="b-orbit" aria-pressed="true">Orbit</button>
+        <button id="b-follow" aria-pressed="false">Follow camera</button>
+        <button id="b-swap" hidden>Map: A</button>
+        <button id="b-gt" aria-pressed="true">GT path</button>
+        <button id="b-reset">Reset view</button>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div id="loading" hidden>Loading map…</div>
+    </div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
+    <div class="card">
+      <div class="pair">
+        <figure><img id="im-gt" alt="Ground-truth frame"><figcaption>Camera frame</figcaption></figure>
+        <figure><img id="im-pred" alt="Map rendered at the estimated pose"><figcaption id="cap-pred">Map render</figcaption></figure>
+        <figure id="fig-pred2" hidden><img id="im-pred2" alt="Second mapper rendered at its estimated pose"><figcaption id="cap-pred2">Map render B</figcaption></figure>
+      </div>
+      <div class="stats">
+        <div><span>Frame</span><b id="s-frame">–</b></div>
+        <div><span>PSNR</span><b id="s-psnr">–</b></div>
+        <div><span>Gaussians</span><b id="s-n">–</b></div>
+        <div><span>Track + map</span><b id="s-ms">–</b></div>
+      </div>
+      <div style="padding:8px 10px" id="s-kind"></div>
+    </div>
+    <div class="card">
+      <div id="chartwrap"><canvas id="chart"></canvas></div>
+      <div class="note">PSNR of the map at that moment, rendered from the frame's camera pose (estimated by the tracker, or ground truth for Replica). Orange dots are held-out frames (never mapped), so they measure novel-view quality; the other frames were mapped, so they are training views. Grey area: Gaussian count. Click or drag to seek.</div>
+    </div>
+  </div>
+</main>
+<footer class="ctl">
+  <button id="play" style="min-width:74px">▶ Play</button>
+  <select id="speed" aria-label="Speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+  <input type="range" id="scrub" min="0" max="0" value="0" step="1" aria-label="Frame">
+  <span id="fnum"></span>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/playcanvas@2.24.0/build/playcanvas.min.js"></script>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+let FPS = 30;                        // playback rate; TUM is recorded at 30 Hz, the Replica copies are subsampled and play slower
+let run = null, meta = null, traj = null, fr = [];
+let B = null, mapSide = "A";          // B: optional second run of the same sequence; mapSide: whose map is shown in 3D
+const COND = {orig: "Original mapper", k3_jr3b: "Joint replay (3 replayed views, batched)"};
+const condName = m => COND[m.cond] || m.cond;
+const mapSrc = () => (mapSide === "B" && B) ? B : {run, meta, fr};
+let cur = 0, playing = false, last = 0, mode = "orbit", showGT = true;
+let lastShownFrame = -1;
+
+/* ---------- PlayCanvas scene ---------- */
+const canvas = $("#gl");
+const app = new pc.Application(canvas, {graphicsDeviceOptions: {antialias: false, alpha: false}});
+app.setCanvasFillMode(pc.FILLMODE_NONE);
+app.setCanvasResolution(pc.RESOLUTION_AUTO);
+function resize() {
+  const r = $("#stage").getBoundingClientRect();
+  app.resizeCanvas(Math.max(2, r.width), Math.max(2, r.height));
+}
+new ResizeObserver(resize).observe($("#stage")); resize();
+
+const cam = new pc.Entity("cam");
+cam.addComponent("camera", {clearColor: new pc.Color(0.063, 0.067, 0.078), fov: 50, nearClip: 0.02, farClip: 100});
+app.root.addChild(cam);
+// TUM world is z-up; PlayCanvas is y-up. Everything below is expressed in TUM world coordinates under this root.
+const world = new pc.Entity("world"); world.setEulerAngles(-90, 0, 0);
+app.root.addChild(world);
+const Rw = new pc.Mat4().setFromEulerAngles(-90, 0, 0);
+const toView = (x, y, z) => Rw.transformPoint(new pc.Vec3(x, y, z));
+
+const orbit = {yaw: 35, pitch: 22, dist: 3, target: new pc.Vec3(), home: null};
+function placeOrbit() {
+  const yaw = orbit.yaw * Math.PI / 180, pit = orbit.pitch * Math.PI / 180;
+  const d = orbit.dist;
+  const p = new pc.Vec3(orbit.target.x + d * Math.cos(pit) * Math.sin(yaw), orbit.target.y + d * Math.sin(pit), orbit.target.z + d * Math.cos(pit) * Math.cos(yaw));
+  cam.setPosition(p); cam.lookAt(orbit.target);
+}
+function placeFollow(i) {
+  const m = new pc.Mat4().set(mapSrc().fr[i].c2w);       // TUM c2w is row-major, OpenCV camera (x right, y down, z fwd)
+  m.transpose();                                 // pc.Mat4 is column-major
+  const flip = new pc.Mat4().setScale(1, -1, -1);
+  const w = new pc.Mat4().mul2(Rw, m).mul(flip); // OpenCV camera -> PlayCanvas camera (y up, looks down -z)
+  cam.setPosition(w.getTranslation());
+  cam.setRotation(new pc.Quat().setFromMat4(w));
+}
+function setMode(m) {
+  mode = m;
+  $("#b-orbit").setAttribute("aria-pressed", m === "orbit"); $("#b-follow").setAttribute("aria-pressed", m === "follow");
+  if (m === "follow" && traj) { const [fx, fy, , , W, H] = traj.K; cam.camera.fov = 2 * Math.atan(H / 2 / fy) * 180 / Math.PI; cam.camera.horizontalFov = false; }
+  else cam.camera.fov = 50;
+}
+$("#b-orbit").onclick = () => setMode("orbit");
+$("#b-follow").onclick = () => setMode("follow");
+$("#b-gt").onclick = e => { showGT = !showGT; e.currentTarget.setAttribute("aria-pressed", showGT); };
+$("#b-reset").onclick = () => { setMode("orbit"); resetOrbit(); };
+
+let drag = null;
+canvas.addEventListener("pointerdown", e => { if (mode !== "orbit") setMode("orbit"); drag = {x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey}; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointerup", () => drag = null);
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    const s = orbit.dist * 0.0012;
+    const r = cam.right.clone().mulScalar(-dx * s), u = cam.up.clone().mulScalar(dy * s);
+    orbit.target.add(r).add(u);
+  } else { orbit.yaw -= dx * 0.4; orbit.pitch = Math.max(-89, Math.min(89, orbit.pitch + dy * 0.4)); }
+});
+canvas.addEventListener("wheel", e => { e.preventDefault(); orbit.dist = Math.max(0.2, Math.min(30, orbit.dist * Math.exp(e.deltaY * 0.0012))); }, {passive: false});
+
+/* ---------- trajectory lines ---------- */
+let segEst = [], segEstB = [], segGT = [], ptsEst = [], frustumCorners = null;
+const COL_B = new pc.Color(0.3, 0.82, 0.75), COL_EST = new pc.Color(1, 0.69, 0.125), COL_GT = new pc.Color(0.55, 0.56, 0.58), COL_CAM = new pc.Color(1, 1, 1);
+function buildSegments() {
+  const P = k => fr.map(r => toView(r[k][3], r[k][7], r[k][11]));
+  ptsEst = P("c2w"); const g = P("gt_c2w");
+  const seg = pts => { const s = []; for (let i = 1; i < pts.length; i++) s.push(pts[i - 1], pts[i]); return s; };
+  segEst = seg(ptsEst); segGT = seg(g);
+  segEstB = B ? seg(B.fr.map(r => toView(r.c2w[3], r.c2w[7], r.c2w[11]))) : [];
+  const [fx, fy, cx, cy, W, H] = traj.K, d = 0.12;          // frustum drawn 0.12 m deep
+  frustumCorners = [[0, 0], [W, 0], [W, H], [0, H]].map(([u, v]) => [(u - cx) / fx * d, (v - cy) / fy * d, d]);
+}
+function drawOverlay() {
+  if (!fr.length || mode === "follow") return;
+  const gtp = meta.poses === "gt";   // estimated == ground truth: draw a single path
+  if (showGT && !gtp) app.drawLines(segGT, COL_GT, false);
+  if (cur > 0) app.drawLines(segEst.slice(0, 2 * cur), COL_EST, false);
+  if (B && !gtp && cur > 0) app.drawLines(segEstB.slice(0, 2 * Math.min(cur, B.fr.length - 1)), COL_B, false);
+  const c2w = (mapSide === "B" && B ? B.fr[cur] : fr[cur]).c2w, o = [c2w[3], c2w[7], c2w[11]];
+  const w = ([x, y, z]) => toView(c2w[0] * x + c2w[1] * y + c2w[2] * z + o[0], c2w[4] * x + c2w[5] * y + c2w[6] * z + o[1], c2w[8] * x + c2w[9] * y + c2w[10] * z + o[2]);
+  const O = w([0, 0, 0]), C = frustumCorners.map(w), L = [];
+  C.forEach((p, i) => { L.push(O, p, p, C[(i + 1) % 4]); });
+  app.drawLines(L, COL_CAM, false);
+}
+
+/* ---------- map snapshots ---------- */
+const snapEnt = new Map();            // frame -> {entity, state}
+let wantedSnap = null, shownSnap = null;
+function snapFor(i) { const m = mapSrc().meta; let s = m.snapshots[0]; for (const x of m.snapshots) if (x.frame <= i) s = x; return {...s, run: mapSrc().run}; }
+const skey = s => s.run + ":" + s.frame;
+function loadSnap(s) {
+  if (snapEnt.has(skey(s))) return snapEnt.get(skey(s));
+  const rec = {entity: null, state: "loading"}; snapEnt.set(skey(s), rec);
+  const asset = new pc.Asset("map" + skey(s), "gsplat", {url: `data/${s.run}/${s.file}`});
+  asset.on("load", () => {
+    const e = new pc.Entity("splat" + s.frame); e.addComponent("gsplat", {asset}); e.enabled = false; world.addChild(e);
+    rec.entity = e; rec.state = "ready"; applySnap();
+  });
+  asset.on("error", err => { rec.state = "error"; console.error(err); });
+  app.assets.add(asset); app.assets.load(asset);
+  return rec;
+}
+function applySnap() {
+  if (!wantedSnap) return;
+  const rec = snapEnt.get(skey(wantedSnap));
+  if (rec && rec.state === "ready") {
+    for (const [k, r] of snapEnt) if (r.entity) r.entity.enabled = (k === skey(wantedSnap));
+    shownSnap = wantedSnap;
+    // keep memory bounded: drop splats far from the playhead (or of the other run)
+    for (const [k, r] of snapEnt) { const [rn, f] = [k.slice(0, k.lastIndexOf(":")), +k.slice(k.lastIndexOf(":") + 1)]; if (r.state === "ready" && (rn !== wantedSnap.run || Math.abs(f - wantedSnap.frame) > 150)) { r.entity.destroy(); snapEnt.delete(k); } }
+  }
+  const showing = shownSnap && skey(shownSnap) === skey(wantedSnap);
+  $("#loading").hidden = showing || (shownSnap && snapEnt.get(skey(shownSnap))?.state === "ready");
+  updateHud();
+}
+function ensureSnap(i) {
+  const s = snapFor(i);
+  if (!wantedSnap || skey(s) !== skey(wantedSnap)) { wantedSnap = s; loadSnap(s); applySnap(); const ms = mapSrc().meta.snapshots, nx = ms.find(x => x.frame > s.frame); if (nx && playing) loadSnap({...nx, run: s.run}); }
+}
+function updateHud() {
+  const s = shownSnap || wantedSnap;
+  const who = B ? (mapSide === "B" ? condName(B.meta) : condName(meta)) + " · " : "";
+  $("#hud").textContent = s ? `${who}map snapshot @ frame ${s.frame}` + (shownSnap && wantedSnap && skey(shownSnap) === skey(wantedSnap) ? "" : " (loading…)") : "";
+}
+
+/* ---------- panels ---------- */
+const imGT = $("#im-gt"), imPred = $("#im-pred");
+const pad = n => String(n).padStart(4, "0");
+const preload = new Map();
+function setFrameImages(i) {
+  const srcs = (j) => [`data/${run}/frames/gt_${pad(j)}.jpg`, `data/${run}/frames/pred_${pad(j)}.jpg`, ...(B ? [`data/${B.run}/frames/pred_${pad(j)}.jpg`] : [])];
+  const [a, b, c] = srcs(i); imGT.src = a; imPred.src = b; if (c) $("#im-pred2").src = c;
+  for (let k = 1; k <= 6; k++) { const j = i + k; if (j < N() && !preload.has(j)) { preload.set(j, srcs(j).map(u => { const im = new Image(); im.src = u; return im; })); } }
+  if (preload.size > 80) preload.delete(preload.keys().next().value);
+}
+function showFrame(i) {
+  const r = fr[i];
+  const rb = B ? B.fr[i] : null;
+  $("#s-frame").textContent = `${i} / ${N() - 1}`;
+  $("#s-psnr").innerHTML = B ? `<span style="color:var(--acc)">${r.psnr.toFixed(1)}</span> / <span style="color:var(--b)">${rb.psnr.toFixed(1)}</span> dB` : r.psnr.toFixed(1) + " dB";
+  $("#s-n").textContent = B ? `${r.n.toLocaleString()} / ${rb.n.toLocaleString()}` : r.n.toLocaleString();
+  const msf = x => (x.track_ms + x.map_ms) ? `${(x.track_ms + x.map_ms).toFixed(0)}` : "–";
+  $("#s-ms").textContent = i ? (B ? `${msf(r)} / ${msf(rb)} ms` : `${msf(r)} ms`) : "init";
+  $("#s-kind").innerHTML = i === 0 ? '<span class="badge map">initialisation from the first frame</span>'
+    : r.held ? `<span class="badge held">held-out · ${meta.poses === "gt" ? "pose given" : "tracked"}, not mapped</span> novel view of the current map`
+             : '<span class="badge map">mapped frame</span> tracked then used to update the map';
+  $("#fnum").textContent = meta.poses === "gt" ? `frame ${i}` : `${(i / FPS).toFixed(1)} s · frame ${i}`;
+  $("#scrub").value = i;
+  setFrameImages(i); drawChart();
+}
+
+/* ---------- chart ---------- */
+const chart = $("#chart"), cx2 = chart.getContext("2d");
+function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+function drawChart() {
+  if (!fr.length) return;
+  const series = [{fr, col: "--acc", dots: "--warn"}, ...(B ? [{fr: B.fr, col: "--b", dots: "--b", dash: true}] : [])];
+  const dpr = devicePixelRatio || 1, w = chart.clientWidth, h = chart.clientHeight;
+  if (chart.width !== w * dpr) { chart.width = w * dpr; chart.height = h * dpr; }
+  const g = cx2; g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const L = 34, R = 6, T = 6, Bm = 18, n = N();
+  const lo = 10, hi = Math.max(30, Math.ceil(Math.max(...series.flatMap(x => x.fr.map(r => r.psnr))) / 5) * 5);
+  const X = i => L + (w - L - R) * i / (n - 1), Y = v => T + (h - T - Bm) * (1 - (v - lo) / (hi - lo));
+  const nmax = Math.max(...series.flatMap(x => x.fr.map(r => r.n)));
+  g.fillStyle = css("--line"); g.globalAlpha = .55; g.beginPath(); g.moveTo(X(0), h - Bm);
+  fr.slice(0, n).forEach((r, i) => g.lineTo(X(i), h - Bm - (h - T - Bm) * 0.45 * r.n / nmax)); g.lineTo(X(n - 1), h - Bm); g.fill(); g.globalAlpha = 1;
+  g.strokeStyle = css("--line"); g.fillStyle = css("--mut"); g.font = "11px system-ui"; g.lineWidth = 1;
+  for (let v = lo; v <= hi; v += 5) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(w - R, Y(v)); g.stroke(); g.fillText(v, 6, Y(v) + 4); }
+  for (let i = 0; i < n; i += 100) g.fillText(i, X(i) - 6, h - 4);
+  for (const sr of series) {
+    g.strokeStyle = css(sr.col); g.lineWidth = 1.4; g.setLineDash(sr.dash ? [4, 2] : []); g.beginPath();
+    sr.fr.slice(0, n).forEach((r, i) => { const x = X(i), y = Y(Math.max(lo, r.psnr)); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); g.setLineDash([]);
+    g.fillStyle = css(sr.dots); sr.fr.slice(0, n).forEach((r, i) => { if (r.held) { g.beginPath(); g.arc(X(i), Y(Math.max(lo, r.psnr)), 2.2, 0, 7); g.fill(); } });
+  }
+  g.strokeStyle = css("--ink"); g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(cur), T); g.lineTo(X(cur), h - Bm); g.stroke();
+  chart._X = X;
+}
+function seekFromChart(e) {
+  const r = chart.getBoundingClientRect(), L = 34, R = 6;
+  const t = (e.clientX - r.left - L) / (r.width - L - R); seek(Math.round(Math.max(0, Math.min(1, t)) * (N() - 1)));
+}
+let chartDrag = false;
+chart.addEventListener("pointerdown", e => { chartDrag = true; chart.setPointerCapture(e.pointerId); seekFromChart(e); });
+chart.addEventListener("pointermove", e => { if (chartDrag) seekFromChart(e); });
+chart.addEventListener("pointerup", () => chartDrag = false);
+
+/* ---------- playback ---------- */
+const N = () => B ? Math.min(fr.length, B.fr.length) : fr.length;
+function seek(i) { cur = Math.max(0, Math.min(N() - 1, i)); }
+$("#scrub").addEventListener("input", e => { seek(+e.target.value); });
+$("#play").onclick = () => { playing = !playing; if (playing && cur >= N() - 1) cur = 0; $("#play").textContent = playing ? "❚❚ Pause" : "▶ Play"; last = performance.now(); };
+addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT") return;
+  if (e.code === "Space") { e.preventDefault(); $("#play").click(); }
+  else if (e.code === "ArrowRight") seek(cur + (e.shiftKey ? 10 : 1));
+  else if (e.code === "ArrowLeft") seek(cur - (e.shiftKey ? 10 : 1));
+  else if (e.code === "Home") seek(0);
+  else if (e.code === "KeyF") setMode(mode === "follow" ? "orbit" : "follow");
+});
+addEventListener("resize", drawChart);
+let acc = 0;
+app.on("update", dt => {
+  if (!fr.length) return;
+  if (playing) {
+    acc += dt * FPS * (+$("#speed").value);
+    const step = Math.floor(acc); acc -= step;
+    if (step) { cur = Math.min(N() - 1, cur + step); if (cur >= N() - 1) { playing = false; $("#play").textContent = "▶ Play"; } }
+  }
+  if (cur !== lastShownFrame) { lastShownFrame = cur; showFrame(cur); ensureSnap(cur); }
+  if (mode === "follow") placeFollow(cur); else placeOrbit();
+  drawOverlay();
+});
+
+/* ---------- boot ---------- */
+function resetOrbit() {
+  const xs = ptsEst; const c = new pc.Vec3(); xs.forEach(p => c.add(p)); c.mulScalar(1 / xs.length);
+  let r = 0; xs.forEach(p => r = Math.max(r, p.distance(c)));
+  // aim a little way along the average viewing direction, so near-static sequences are seen from outside the scene
+  const f = new pc.Vec3(); fr.forEach(q => f.add(Rw.transformVector(new pc.Vec3(q.c2w[2], q.c2w[6], q.c2w[10]))));
+  f.mulScalar(1 / fr.length); const reach = Math.min(1.5, f.length() * 1.5);
+  orbit.target.copy(c).add(f.normalize().mulScalar(reach)); orbit.dist = Math.max(2.5, r * 3.2); orbit.yaw = 35; orbit.pitch = 24;
+}
+const getRun = async name => { const [m, t] = await Promise.all([fetch(`data/${name}/meta.json`).then(r => r.json()), fetch(`data/${name}/trajectory.json`).then(r => r.json())]); return {run: name, meta: m, traj: t, fr: t.frames}; };
+let INDEX = [];
+function resetMaps() { for (const [, r] of snapEnt) r.entity?.destroy(); snapEnt.clear(); wantedSnap = shownSnap = null; preload.clear(); lastShownFrame = -1; }
+async function loadRun(name, cmpName) {
+  playing = false; $("#play").textContent = "▶ Play"; fr = [];   // pauses the update loop while loading
+  const [a, b] = await Promise.all([getRun(name), cmpName ? getRun(cmpName) : null]);
+  resetMaps(); run = a.run; meta = a.meta; traj = a.traj; B = b; mapSide = "A"; $("#b-swap").textContent = "Map: A";
+  fr = a.fr;
+  // compare selector: other runs of the same sequence
+  const cs = $("#cmp"); cs.innerHTML = ""; cs.add(new Option("— none —", ""));
+  INDEX.filter(r => r.scene === meta.scene && r.name !== name).forEach(r => cs.add(new Option(r.label, r.name)));
+  cs.value = cmpName || "";
+  cur = 0; $("#scrub").max = N() - 1;
+  FPS = meta.fps || 30;
+  const sm = (m, col) => `<span class="sw" style="background:var(${col})"></span>${condName(m)}: held-out ${m.heldout_mean_psnr?.toFixed(2)} dB · ${m.final_gaussians.toLocaleString()} Gaussians · ${(m.mean_track_ms + m.mean_map_ms).toFixed(0)} ms/frame`;
+  $("#summary").innerHTML = `${meta.n_frames} frames${meta.poses === "gt" ? " · ground-truth poses, no tracking" : ""} · ` + sm(meta, "--acc") + (B ? " &nbsp; " + sm(B.meta, "--b") : "");
+  $("#cap-pred").textContent = B ? "A · " + condName(meta) : "Map render";
+  $("#cap-pred2").textContent = B ? "B · " + condName(B.meta) : "";
+  $("#fig-pred2").hidden = !B; document.querySelector(".pair").style.setProperty("--cols", B ? 3 : 2);
+  $("#b-swap").hidden = !B;
+  $("#legend").innerHTML = meta.poses === "gt" ? `<span><i style="background:#ffb020"></i>ground-truth camera path</span>`
+    : `<span><i style="background:#ffb020"></i>estimated${B ? " A" : ""}</span>` + (B ? `<span><i style="background:#4dd0bf"></i>estimated B</span>` : "") + `<span><i style="background:#8d8f95"></i>ground truth</span>`;
+  $("#b-gt").hidden = meta.poses === "gt";
+  buildSegments(); resetOrbit(); setMode(meta.poses === "gt" ? "follow" : "orbit");   // rooms: start inside, on the camera path
+}
+$("#b-swap").onclick = () => { mapSide = mapSide === "A" ? "B" : "A"; $("#b-swap").textContent = "Map: " + mapSide; wantedSnap = shownSnap = null; for (const [, r] of snapEnt) r.entity && (r.entity.enabled = false); lastShownFrame = -1; };
+(async () => {
+  INDEX = await fetch("data/index.json").then(r => r.json());
+  // main selector: one entry per sequence (the joint-replay run when there is one); the other mapper goes to "compare with"
+  const sel = $("#run"), seen = new Set();
+  [...INDEX].sort((a, b) => (b.cond === "k3_jr3b") - (a.cond === "k3_jr3b")).forEach(r => { if (!seen.has(r.scene)) { seen.add(r.scene); sel.add(new Option(r.scene.startsWith("replica_") ? "Replica " + r.scene.slice(8) + " (GT poses)" : r.scene.replace(/^fr(\d)_/, "TUM fr$1/"), r.name)); } });
+  [...sel.options].sort((a, b) => (a.text.startsWith("Replica") - b.text.startsWith("Replica")) || a.text.localeCompare(b.text, undefined, {numeric: true})).forEach(o => sel.add(o));
+  const q = new URLSearchParams(location.search), want = q.get("run");
+  if (want && INDEX.some(r => r.name === want)) { if (![...sel.options].some(o => o.value === want)) sel.add(new Option(INDEX.find(r => r.name === want).label, want)); sel.value = want; }
+  // default: compare with the other condition of the same sequence when one was built
+  const pair = n => { const sc = INDEX.find(r => r.name === n)?.scene; return INDEX.find(r => r.scene === sc && r.name !== n)?.name || ""; };
+  sel.onchange = () => loadRun(sel.value, pair(sel.value));
+  $("#cmp").onchange = e => loadRun(sel.value, e.target.value);
+  app.start();
+  await loadRun(sel.value, q.has("cmp") ? q.get("cmp") : pair(sel.value));
+  window.__replay = {cam, seek, setMode, get state() { return {cur, mode, shown: shownSnap?.frame, wanted: wantedSnap?.frame, B: B?.run, mapSide}; }, swap: () => $("#b-swap").click()};
+})();
+</script>
+</body>
+</html>
