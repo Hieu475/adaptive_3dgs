@@ -49,3 +49,4 @@ results/logs/*.DONE
 
 # Local monitoring dashboard (not part of the paper repo)
 viewer/dashboard/
+viewer/replay/data/

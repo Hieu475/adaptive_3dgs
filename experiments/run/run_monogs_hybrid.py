@@ -37,7 +37,30 @@ def parse():
     ap.add_argument("--track_iters", type=int, default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out_dir", type=Path, default=ROOT / "results" / "baselines" / "monogs_hybrid")
+    ap.add_argument("--dump", action="store_true",
+                    help="also write per-frame poses/PSNR, GT+rendered thumbnails and map snapshots for the replay viewer "
+                         "(<out_dir>/dump/<scene>_<cond>/); timings are unaffected, the extra renders happen outside the timers")
+    ap.add_argument("--dump_every", type=int, default=1, help="write thumbnails for every k-th frame")
+    ap.add_argument("--snap_every", type=int, default=50, help="write a map snapshot every k frames (and the last)")
     return ap.parse_args()
+
+
+def write_ply(path, gm):
+    """3DGS-style binary PLY (SH degree 0, log-scales, logit opacity) from our Gaussian model."""
+    C0_ = 0.28209479177387814
+    with torch.no_grad():
+        pos = gm.positions.detach().float().cpu().numpy()
+        col = ((gm.get_colors(None) - 0.5) / C0_).detach().float().cpu().numpy()
+        op = gm._opacity.detach().float().reshape(-1).cpu().numpy()
+        sc = gm._scaling.detach().float().cpu().numpy()
+        q = gm.rotations.detach().float().cpu().numpy()
+    n = len(pos)
+    names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+    arr = np.concatenate([pos, col, op[:, None], sc, q], axis=1).astype("<f4")
+    hdr = "ply\nformat binary_little_endian 1.0\nelement vertex %d\n" % n + "".join("property float %s\n" % k for k in names) + "end_header\n"
+    with open(path, "wb") as f:
+        f.write(hdr.encode("ascii"))
+        f.write(arr.tobytes())
 
 
 def main():
@@ -138,6 +161,11 @@ def main():
         pipe = OnlineReconstructionPipeline(config=pcfg, device="cuda")
         vgg.STATES.clear(); vgg.TT_STATES.clear()
         cams, est, gt, held, mapped_psnr, held_psnr, t_trk, t_map, held_idx = [], [], [], [], [], [], [], [], []
+        dump_dir, dump_rec = None, []
+        if a.dump:
+            import cv2
+            dump_dir = a.out_dir / "dump" / f"{scene}_{name}"
+            (dump_dir / "frames").mkdir(parents=True, exist_ok=True)
         for i in range(n):
             vp = Camera.init_from_dataset(dataset, i, proj)
             vp.compute_grad_mask(cfg)
@@ -163,6 +191,19 @@ def main():
             est.append(np.linalg.inv(w2c(vp).cpu().numpy()))
             gt_pose = np.eye(4); gt_pose[:3, :3] = vp.R_gt.cpu().numpy(); gt_pose[:3, 3] = vp.T_gt.cpu().numpy()
             gt.append(np.linalg.inv(gt_pose))
+            if dump_dir is not None:  # replay-viewer dump; after the timers, eval_frame changes no state
+                out = pipe.eval_frame(rgb=rgb, depth=depth, pose=w2c(vp).detach(), return_images=True)
+                rec = {"i": i, "psnr": float(out["psnr"]), "held": bool(i > 0 and i % a.holdout_every == 0),
+                       "n": int(pipe.gaussian_model.num_gaussians), "track_ms": 1000 * t_trk[-1] if t_trk else 0.0,
+                       "map_ms": 1000 * t_map[-1] if t_map else 0.0, "c2w": est[-1].reshape(-1).tolist(), "gt_c2w": gt[-1].reshape(-1).tolist()}
+                dump_rec.append(rec)
+                if i % a.dump_every == 0:
+                    for tag, img in (("gt", rgb), ("pred", out["images"]["rgb_prediction"])):
+                        im = (torch.clamp(img.cpu(), 0, 1).numpy() * 255).astype(np.uint8)
+                        im = cv2.resize(im, (320, 240), interpolation=cv2.INTER_AREA)
+                        cv2.imwrite(str(dump_dir / "frames" / f"{tag}_{i:04d}.jpg"), im[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 82])
+                if i % a.snap_every == 0 or i == n - 1:
+                    write_ply(dump_dir / f"map_{i:04d}.ply", pipe.gaussian_model)
             vp.clean()
         final_psnr = []
         for i, pose in held_idx:  # final map on the held-out frames, MonoGS' psnr with its pixel mask
@@ -183,6 +224,10 @@ def main():
                "track_ms": 1000 * float(np.mean(t_trk)), "map_ms": 1000 * float(np.mean(t_map)),
                "N_final": int(pipe.gaussian_model.num_gaussians), "n_heldout": len(held_psnr)}
         target.write_text(json.dumps(res, indent=1))
+        if dump_dir is not None:
+            K_ = [float(dataset.fx), float(dataset.fy), float(dataset.cx), float(dataset.cy), int(dataset.width), int(dataset.height)]
+            (dump_dir / "trajectory.json").write_text(json.dumps({"scene": scene, "cond": name, "K": K_, "thumb": [320, 240],
+                                                                  "holdout_every": a.holdout_every, "frames": dump_rec}))
         print("DONE", json.dumps(res), flush=True)
         del pipe; torch.cuda.empty_cache()
 
