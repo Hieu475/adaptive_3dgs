@@ -108,7 +108,7 @@ const $ = s => document.querySelector(s);
 const FPS = 30;                       // TUM is recorded at 30 Hz
 let run = null, meta = null, traj = null, fr = [];
 let B = null, mapSide = "A";          // B: optional second run of the same sequence; mapSide: whose map is shown in 3D
-const COND = {orig: "Original mapper", k3_jr3b: "3-view joint replay"};
+const COND = {orig: "Original mapper", k3_jr3b: "Joint replay (3 replayed views, batched)"};
 const condName = m => COND[m.cond] || m.cond;
 const mapSrc = () => (mapSide === "B" && B) ? B : {run, meta, fr};
 let cur = 0, playing = false, last = 0, mode = "orbit", showGT = true;

@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-COND = {"orig": "original mapper", "k3_jr3b": "3-view joint replay"}
+COND = {"orig": "original mapper", "k3_jr3b": "joint replay (3 replayed views, batched)"}
 
 
 def main():
