@@ -26,6 +26,7 @@ main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:12
 .hud{position:absolute;left:10px;top:10px;color:#e8e8e6;font-size:12px;background:rgba(0,0,0,.45);padding:4px 8px;border-radius:6px;pointer-events:none}
 .tools{position:absolute;right:10px;top:10px;display:flex;gap:6px}
 .tools button{background:rgba(20,20,24,.7);color:#eee;border-color:rgba(255,255,255,.18);padding:3px 9px;font-size:12px}
+.tools button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
 .legend{position:absolute;left:10px;bottom:10px;color:#ddd;font-size:11px;background:rgba(0,0,0,.45);padding:4px 8px;border-radius:6px;pointer-events:none;display:flex;gap:12px}
 .legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
 #loading{position:absolute;inset:0;display:grid;place-items:center;color:#ccc;background:rgba(0,0,0,.35);pointer-events:none}
@@ -90,7 +91,7 @@ footer.ctl input[type=range]{flex:1;accent-color:var(--acc)}
     </div>
     <div class="card">
       <div id="chartwrap"><canvas id="chart"></canvas></div>
-      <div class="note">PSNR of the map at that moment, rendered from the estimated pose. Orange dots are held-out frames (tracked, never mapped), so they measure novel-view quality; the other frames were mapped, so they are training views. Grey area: Gaussian count. Click or drag to seek.</div>
+      <div class="note">PSNR of the map at that moment, rendered from the frame's camera pose (estimated by the tracker, or ground truth for Replica). Orange dots are held-out frames (never mapped), so they measure novel-view quality; the other frames were mapped, so they are training views. Grey area: Gaussian count. Click or drag to seek.</div>
     </div>
   </div>
 </main>
@@ -105,7 +106,7 @@ footer.ctl input[type=range]{flex:1;accent-color:var(--acc)}
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
-const FPS = 30;                       // TUM is recorded at 30 Hz
+let FPS = 30;                        // playback rate; TUM is recorded at 30 Hz, the Replica copies are subsampled and play slower
 let run = null, meta = null, traj = null, fr = [];
 let B = null, mapSide = "A";          // B: optional second run of the same sequence; mapSide: whose map is shown in 3D
 const COND = {orig: "Original mapper", k3_jr3b: "Joint replay (3 replayed views, batched)"};
@@ -189,9 +190,10 @@ function buildSegments() {
 }
 function drawOverlay() {
   if (!fr.length || mode === "follow") return;
-  if (showGT) app.drawLines(segGT, COL_GT, false);
+  const gtp = meta.poses === "gt";   // estimated == ground truth: draw a single path
+  if (showGT && !gtp) app.drawLines(segGT, COL_GT, false);
   if (cur > 0) app.drawLines(segEst.slice(0, 2 * cur), COL_EST, false);
-  if (B && cur > 0) app.drawLines(segEstB.slice(0, 2 * Math.min(cur, B.fr.length - 1)), COL_B, false);
+  if (B && !gtp && cur > 0) app.drawLines(segEstB.slice(0, 2 * Math.min(cur, B.fr.length - 1)), COL_B, false);
   const c2w = (mapSide === "B" && B ? B.fr[cur] : fr[cur]).c2w, o = [c2w[3], c2w[7], c2w[11]];
   const w = ([x, y, z]) => toView(c2w[0] * x + c2w[1] * y + c2w[2] * z + o[0], c2w[4] * x + c2w[5] * y + c2w[6] * z + o[1], c2w[8] * x + c2w[9] * y + c2w[10] * z + o[2]);
   const O = w([0, 0, 0]), C = frustumCorners.map(w), L = [];
@@ -255,11 +257,12 @@ function showFrame(i) {
   $("#s-frame").textContent = `${i} / ${N() - 1}`;
   $("#s-psnr").innerHTML = B ? `<span style="color:var(--acc)">${r.psnr.toFixed(1)}</span> / <span style="color:var(--b)">${rb.psnr.toFixed(1)}</span> dB` : r.psnr.toFixed(1) + " dB";
   $("#s-n").textContent = B ? `${r.n.toLocaleString()} / ${rb.n.toLocaleString()}` : r.n.toLocaleString();
-  $("#s-ms").textContent = i ? (B ? `${(r.track_ms + r.map_ms).toFixed(0)} / ${(rb.track_ms + rb.map_ms).toFixed(0)} ms` : `${(r.track_ms + r.map_ms).toFixed(0)} ms`) : "init";
+  const msf = x => (x.track_ms + x.map_ms) ? `${(x.track_ms + x.map_ms).toFixed(0)}` : "–";
+  $("#s-ms").textContent = i ? (B ? `${msf(r)} / ${msf(rb)} ms` : `${msf(r)} ms`) : "init";
   $("#s-kind").innerHTML = i === 0 ? '<span class="badge map">initialisation from the first frame</span>'
-    : r.held ? '<span class="badge held">held-out · tracked, not mapped</span> novel view of the current map'
+    : r.held ? `<span class="badge held">held-out · ${meta.poses === "gt" ? "pose given" : "tracked"}, not mapped</span> novel view of the current map`
              : '<span class="badge map">mapped frame</span> tracked then used to update the map';
-  $("#fnum").textContent = `${(i / FPS).toFixed(1)} s · frame ${i}`;
+  $("#fnum").textContent = meta.poses === "gt" ? `frame ${i}` : `${(i / FPS).toFixed(1)} s · frame ${i}`;
   $("#scrub").value = i;
   setFrameImages(i); drawChart();
 }
@@ -348,22 +351,25 @@ async function loadRun(name, cmpName) {
   INDEX.filter(r => r.scene === meta.scene && r.name !== name).forEach(r => cs.add(new Option(r.label, r.name)));
   cs.value = cmpName || "";
   cur = 0; $("#scrub").max = N() - 1;
+  FPS = meta.fps || 30;
   const sm = (m, col) => `<span class="sw" style="background:var(${col})"></span>${condName(m)}: held-out ${m.heldout_mean_psnr?.toFixed(2)} dB · ${m.final_gaussians.toLocaleString()} Gaussians · ${(m.mean_track_ms + m.mean_map_ms).toFixed(0)} ms/frame`;
-  $("#summary").innerHTML = `${meta.n_frames} frames · ` + sm(meta, "--acc") + (B ? " &nbsp; " + sm(B.meta, "--b") : "");
+  $("#summary").innerHTML = `${meta.n_frames} frames${meta.poses === "gt" ? " · ground-truth poses, no tracking" : ""} · ` + sm(meta, "--acc") + (B ? " &nbsp; " + sm(B.meta, "--b") : "");
   $("#cap-pred").textContent = B ? "A · " + condName(meta) : "Map render";
   $("#cap-pred2").textContent = B ? "B · " + condName(B.meta) : "";
   $("#fig-pred2").hidden = !B; document.querySelector(".pair").style.setProperty("--cols", B ? 3 : 2);
   $("#b-swap").hidden = !B;
-  $("#legend").innerHTML = `<span><i style="background:#ffb020"></i>estimated${B ? " A" : ""}</span>` + (B ? `<span><i style="background:#4dd0bf"></i>estimated B</span>` : "") + `<span><i style="background:#8d8f95"></i>ground truth</span>`;
-  buildSegments(); resetOrbit(); setMode("orbit");
+  $("#legend").innerHTML = meta.poses === "gt" ? `<span><i style="background:#ffb020"></i>ground-truth camera path</span>`
+    : `<span><i style="background:#ffb020"></i>estimated${B ? " A" : ""}</span>` + (B ? `<span><i style="background:#4dd0bf"></i>estimated B</span>` : "") + `<span><i style="background:#8d8f95"></i>ground truth</span>`;
+  $("#b-gt").hidden = meta.poses === "gt";
+  buildSegments(); resetOrbit(); setMode(meta.poses === "gt" ? "follow" : "orbit");   // rooms: start inside, on the camera path
 }
 $("#b-swap").onclick = () => { mapSide = mapSide === "A" ? "B" : "A"; $("#b-swap").textContent = "Map: " + mapSide; wantedSnap = shownSnap = null; for (const [, r] of snapEnt) r.entity && (r.entity.enabled = false); lastShownFrame = -1; };
 (async () => {
   INDEX = await fetch("data/index.json").then(r => r.json());
   // main selector: one entry per sequence (the joint-replay run when there is one); the other mapper goes to "compare with"
   const sel = $("#run"), seen = new Set();
-  [...INDEX].sort((a, b) => (b.cond === "k3_jr3b") - (a.cond === "k3_jr3b")).forEach(r => { if (!seen.has(r.scene)) { seen.add(r.scene); sel.add(new Option(r.scene.replace(/^fr(\d)_/, "TUM fr$1/"), r.name)); } });
-  [...sel.options].sort((a, b) => a.text.localeCompare(b.text, undefined, {numeric: true})).forEach(o => sel.add(o));
+  [...INDEX].sort((a, b) => (b.cond === "k3_jr3b") - (a.cond === "k3_jr3b")).forEach(r => { if (!seen.has(r.scene)) { seen.add(r.scene); sel.add(new Option(r.scene.startsWith("replica_") ? "Replica " + r.scene.slice(8) + " (GT poses)" : r.scene.replace(/^fr(\d)_/, "TUM fr$1/"), r.name)); } });
+  [...sel.options].sort((a, b) => (a.text.startsWith("Replica") - b.text.startsWith("Replica")) || a.text.localeCompare(b.text, undefined, {numeric: true})).forEach(o => sel.add(o));
   const q = new URLSearchParams(location.search), want = q.get("run");
   if (want && INDEX.some(r => r.name === want)) { if (![...sel.options].some(o => o.value === want)) sel.add(new Option(INDEX.find(r => r.name === want).label, want)); sel.value = want; }
   // default: compare with the other condition of the same sequence when one was built

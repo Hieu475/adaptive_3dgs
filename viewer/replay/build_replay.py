@@ -21,6 +21,12 @@ HERE = Path(__file__).resolve().parent
 COND = {"orig": "original mapper", "k3_jr3b": "joint replay (3 replayed views, batched)"}
 
 
+def scene_label(scene):
+    if scene.startswith("replica_"):
+        return "Replica " + scene[len("replica_"):] + " (GT poses)"
+    return "TUM " + scene.replace("_", "/", 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dump_dir", type=Path)
@@ -54,7 +60,7 @@ def main():
     est = np.array([r["c2w"] for r in fr]).reshape(-1, 4, 4)[:, :3, 3]
     gt = np.array([r["gt_c2w"] for r in fr]).reshape(-1, 4, 4)[:, :3, 3]
     ate = float(np.sqrt(np.mean(np.sum((est - gt) ** 2, axis=1))))  # unaligned; the paper reports Umeyama-aligned ATE
-    meta = {"name": name, "label": a.label or f"TUM {traj['scene'].replace('fr', 'fr', 1).replace('_', '/', 1)} · {COND.get(traj['cond'], traj['cond'])}", "scene": traj["scene"], "cond": traj["cond"],
+    meta = {"name": name, "label": a.label or f"{scene_label(traj['scene'])} · {COND.get(traj['cond'], traj['cond'])}", "poses": traj.get("poses", "tracked"), "fps": traj.get("fps", 30), "scene": traj["scene"], "cond": traj["cond"],
             "n_frames": len(fr), "snapshots": snaps, "heldout_mean_psnr": float(np.mean(held)) if held else None,
             "final_gaussians": fr[-1]["n"], "mean_track_ms": float(np.mean([r["track_ms"] for r in fr[1:]])),
             "mean_map_ms": float(np.mean([r["map_ms"] for r in fr[1:]])), "raw_rmse_m": ate}

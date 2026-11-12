@@ -88,6 +88,11 @@ def main():
     ap.add_argument("--H", type=int, default=240)
     ap.add_argument("--W", type=int, default=320)
     ap.add_argument("--out_dir", type=Path, default=ROOT / "results" / "controllers" / "retention")
+    ap.add_argument("--dump", action="store_true",
+                    help="also write per-frame poses/PSNR, GT+rendered thumbnails and map snapshots for the replay viewer "
+                         "(<out_dir>/dump/<scene>_<cond>/, same layout as run_monogs_hybrid.py --dump); poses are ground truth")
+    ap.add_argument("--dump_every", type=int, default=1, help="write thumbnails for every k-th frame")
+    ap.add_argument("--snap_every", type=int, default=10, help="write a map snapshot every k frames (and the last)")
     a = ap.parse_args()
     torch.cuda.set_per_process_memory_fraction(0.70, 0)
     for sc in a.scenes:
@@ -123,6 +128,30 @@ def main():
                 pipe = OnlineReconstructionPipeline(config=cfg, device="cuda")
                 pipe.initialize(rgb=frames[0]["rgb"], depth=frames[0]["depth"], intrinsics=intr, pose=frames[0]["pose"])
                 held, causal, mapped_idx, t_ms = [], [], [], []
+                dump_dir, dump_rec = None, []
+                if a.dump:
+                    import cv2
+                    from experiments.run.run_monogs_hybrid import write_ply
+                    dump_dir = a.out_dir / "dump" / f"{sc}_{name}{a.tag}"
+                    (dump_dir / "frames").mkdir(parents=True, exist_ok=True)
+
+                def dump_frame(t, ms):  # after the timers; eval_frame changes no state
+                    f = frames[t]
+                    out = pipe.eval_frame(rgb=f["rgb"], depth=f["depth"], pose=f["pose"], return_images=True)
+                    c2w = np.linalg.inv(f["pose"].cpu().numpy())
+                    dump_rec.append({"i": t, "psnr": float(out["psnr"]), "held": bool(t > 0 and t % 5 == 0),
+                                     "n": int(pipe.gaussian_model.num_gaussians), "track_ms": 0.0, "map_ms": ms,
+                                     "c2w": c2w.reshape(-1).tolist(), "gt_c2w": c2w.reshape(-1).tolist()})
+                    if t % a.dump_every == 0:
+                        for tag, img in (("gt", f["rgb"]), ("pred", out["images"]["rgb_prediction"])):
+                            im = (torch.clamp(img.cpu(), 0, 1).numpy() * 255).astype(np.uint8)
+                            im = cv2.resize(im, (320, 240), interpolation=cv2.INTER_AREA)
+                            cv2.imwrite(str(dump_dir / "frames" / f"{tag}_{t:04d}.jpg"), im[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, 82])
+                    if t % a.snap_every == 0 or t == n - 1:
+                        write_ply(dump_dir / f"map_{t:04d}.ply", pipe.gaussian_model)
+
+                if dump_dir is not None:
+                    dump_frame(0, 0.0)
                 for t in range(1, n):
                     f = frames[t]
                     if t % 5 == 0:
@@ -133,6 +162,8 @@ def main():
                         pipe.process_frame(rgb=f["rgb"], depth=f["depth"], gt_pose=f["pose"])
                         torch.cuda.synchronize(); t_ms.append(1000 * (time.perf_counter() - t0))
                         mapped_idx.append(t)
+                    if dump_dir is not None:
+                        dump_frame(t, t_ms[-1] if t % 5 else 0.0)
                 ev = lambda t: float(pipe.eval_frame(rgb=frames[t]["rgb"], depth=frames[t]["depth"], pose=frames[t]["pose"])["psnr"])
                 final_held = [ev(t) for t in held]
                 early = [ev(t) for t in mapped_idx[: len(mapped_idx) // 3]][::3]
@@ -142,6 +173,11 @@ def main():
                        "mapped_early_final": float(np.mean(early)), "mapped_late_final": float(np.mean(late)),
                        "N_final": int(pipe.gaussian_model.num_gaussians), "mean_frame_ms": float(np.mean(t_ms[5:]))}
                 target.write_text(json.dumps(res, indent=1))
+                if dump_dir is not None:
+                    Kc = [float(intr[0, 0]), float(intr[1, 1]), float(intr[0, 2]), float(intr[1, 2]), int(a.W), int(a.H)]
+                    (dump_dir / "trajectory.json").write_text(json.dumps({
+                        "scene": sc, "cond": name + a.tag, "K": Kc, "thumb": [320, 240], "holdout_every": 5, "poses": "gt",
+                        "fps": 5, "frames": dump_rec}))
                 print("DONE", sc, name + a.tag, seed, {k: round(v, 2) for k, v in res.items() if isinstance(v, float)}, flush=True)
                 del pipe; torch.cuda.empty_cache()
 
