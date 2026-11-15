@@ -1,0 +1,5 @@
+inherit_from: "configs/rgbd/replica/room0_half_local.yaml"
+# first 1000 of the 2000 frames (datasets/Replica_nice_half/room0_f1000, symlinks): on a 6 GB card the full sequence
+# leaves MonoGS's backend (~3.5 GB late) and our plug-in (~2.2 GB) no headroom, so speed sweeps use this length
+Dataset:
+  dataset_path: "datasets/replica_half/room0_f1000/"
