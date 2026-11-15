@@ -52,7 +52,8 @@ run_scene() {
   kill -TERM -- -"$pid" 2>/dev/null; sleep 5; kill -KILL -- -"$pid" 2>/dev/null
   trap - INT TERM
   if grep -q "A3DGS_PLUGIN " "$log"; then echo "[$scene] plug-in result: $OUT/${scene}.json"; fi
-  grep -qE "CUDA out of memory|OutOfMemoryError" "$log" && echo "[$scene] CUDA OOM in log"
+  if grep -qE "CUDA out of memory|OutOfMemoryError" "$log"; then echo "[$scene] CUDA OOM in log"; [ $status -eq 0 ] && status=3; fi
+  [ -f "$OUT/${scene}.json" ] || { echo "[$scene] no plug-in result written"; [ $status -eq 0 ] && status=4; }
   echo "[$scene] end $(date '+%F %T'), status $status"
   return $status
 }

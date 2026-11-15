@@ -80,6 +80,10 @@ class A3DGSPlugin:
         torch.cuda.synchronize(); self.t_map.append(time.perf_counter() - t0)
         self.frame_of[idx] = self.pipe.frame_count
         self.peak_mb = max(getattr(self, "peak_mb", 0.0), torch.cuda.max_memory_allocated() / 2 ** 20)
+        if len(self.t_map) % 20 == 0:
+            # the GPU is shared with MonoGS's backend (~3.5 GB late in a run): hand cached-but-unused blocks back
+            # (~0.4 GB at frame 1400) so a late allocation in our optimizer does not OOM the frontend
+            torch.cuda.empty_cache()
         if idx % 100 == 1:   # progress line: the launcher's watchdog and post-mortems of OOMs/hangs read it
             free, total = torch.cuda.mem_get_info()
             print(f"A3DGS_PROGRESS frame={idx} N={int(self.pipe.gaussian_model.num_gaussians)} "
