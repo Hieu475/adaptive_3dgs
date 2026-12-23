@@ -1,4 +1,4 @@
-note: 'DRAFT queue for the rented GPU (docs/a A.4, Giai đoạn 2). est_hours are rough laptop-based guesses: re-estimate after the smoke jobs (python experiments/run_queue.py configs/run_queue_final.yaml
+note: 'DRAFT queue for the rented GPU (docs/a A.4, Giai đoạn 2). est_hours are rough laptop-based guesses: re-estimate after the smoke jobs (python experiments/run/run_queue.py configs/run_queue_final.yaml
   --plan). --gpu_profile auto reads results/gpu_profiles/<this gpu>.json written by the calib jobs. P5 jobs (full MonoGS backend integration, SplaTAM, baselines, ScanNet) are added once that code exists; ScanNet
   runs exactly once after the iccv27-freeze tag.'
 sync: null

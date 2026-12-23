@@ -6,7 +6,7 @@ Biến phát hiện thực nghiệm "short-memory Adam + lr ×6 + decay trong fr
 
 ## C.1b Kết quả đo đầu tiên (12/11/2026, lr cố định, 1 seed) — đã được C.1c thay phần kết luận
 
-**Thiết lập:** 4 cảnh dev, 1 seed (42), 320×240, 150 frame, chỉ đổi (β₁, β₂); lr ×6 và decay trong frame giữ nguyên. Metric: PSNR final map trên frame held-out. Kết quả ở `results/controllers/beta_replay_dev/`; script `experiments/run_beta_replay_dev.sh`, `experiments/run_beta_replay_dev_k10.sh`.
+**Thiết lập:** 4 cảnh dev, 1 seed (42), 320×240, 150 frame, chỉ đổi (β₁, β₂); lr ×6 và decay trong frame giữ nguyên. Metric: PSNR final map trên frame held-out. Kết quả ở `results/controllers/beta_replay_dev/`; script `experiments/launch/run_beta_replay_dev.sh`, `experiments/launch/run_beta_replay_dev_k10.sh`.
 
 | (β₁, β₂) | K=2 không replay | K=2 + replay 2 view | K=10 không replay | K=10 + replay 2 view |
 | --- | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ Biến phát hiện thực nghiệm "short-memory Adam + lr ×6 + decay trong fr
 
 ## C.1c Kết quả có quét lr và 3 seed (12/11/2026) — thay thế phần đọc của C.1b
 
-**Thiết lập:** như C.1b, thêm lr\_mult ∈ {0.25, 0.5, 1, 2} (nhân với lr ×6 hiện tại), chọn lr tốt nhất mỗi ô trên seed 42, rồi chạy seed 43, 44 ở lr đó. Script `experiments/run_beta_lr_sweep.py`; bảng `results/controllers/beta_replay_dev/summary_lr_sweep.json`. Số dưới là trung bình 3 seed × 4 cảnh (12 lần chạy); trung bình riêng seed 43/44 (không bị thiên lệch do chọn lr) khác ≤ 0.08 dB. Seed gần như không làm đổi kết quả.
+**Thiết lập:** như C.1b, thêm lr\_mult ∈ {0.25, 0.5, 1, 2} (nhân với lr ×6 hiện tại), chọn lr tốt nhất mỗi ô trên seed 42, rồi chạy seed 43, 44 ở lr đó. Script `experiments/run/run_beta_lr_sweep.py`; bảng `results/controllers/beta_replay_dev/summary_lr_sweep.json`. Số dưới là trung bình 3 seed × 4 cảnh (12 lần chạy); trung bình riêng seed 43/44 (không bị thiên lệch do chọn lr) khác ≤ 0.08 dB. Seed gần như không làm đổi kết quả.
 
 | (β₁, β₂) | K=2 | K=2 + replay | K=10 | K=10 + replay |
 | --- | --- | --- | --- | --- |
@@ -126,7 +126,7 @@ Toàn bộ tab C làm trên laptop 6 GB (4 cảnh dev, chuỗi ngắn; notebook 
 - [x] **Thí nghiệm tương tác β₂ × replay (có/không)**, K=2 và K=10, 1 seed (C.1b)
 - [x] Bài toán đồ chơi `experiments/analyze/adam_streaming_toy.py` (C.1b, mục 5)
 - [x] Lặp lại lưới với 3 seed + quét lr ×0.25…×2 (C.1c)
-- [x] Kiểm tra cấu hình (0.5, 0.999) + lr ×0.5 (`k2_jr2b`, 640×480, 2 seed; `experiments/run_newopt_eval_640.sh`): **test 11 cảnh** 25.17 vs 24.84 dB của cấu hình hiện tại (+0.33, thắng 9/11, tệ nhất replica\_room2 −0.88), vs hệ gốc +6.29 (tệ nhất +1.26); **fresh 5 cửa sổ TUM** 19.85 vs 19.94 (−0.09, thắng 2/5, tệ nhất fr1\_room −0.69), vs hệ gốc +2.80. Thời gian 59 so với 67 ms/frame (hệ gốc 72) — có thể do ít Gaussian hơn, cần kiểm tra. Kết luận: không kém trên trung bình, lợi nhỏ trên Replica, trung tính trên TUM fresh. Nếu đổi thì trình bày là *đơn giản hóa không mất chất lượng* (β₂ gần mặc định, bỏ một tham số đã tune), không phải cải thiện.
+- [x] Kiểm tra cấu hình (0.5, 0.999) + lr ×0.5 (`k2_jr2b`, 640×480, 2 seed; `experiments/launch/run_newopt_eval_640.sh`): **test 11 cảnh** 25.17 vs 24.84 dB của cấu hình hiện tại (+0.33, thắng 9/11, tệ nhất replica\_room2 −0.88), vs hệ gốc +6.29 (tệ nhất +1.26); **fresh 5 cửa sổ TUM** 19.85 vs 19.94 (−0.09, thắng 2/5, tệ nhất fr1\_room −0.69), vs hệ gốc +2.80. Thời gian 59 so với 67 ms/frame (hệ gốc 72) — có thể do ít Gaussian hơn, cần kiểm tra. Kết luận: không kém trên trung bình, lợi nhỏ trên Replica, trung tính trên TUM fresh. Nếu đổi thì trình bày là *đơn giản hóa không mất chất lượng* (β₂ gần mặc định, bỏ một tham số đã tune), không phải cải thiện.
 - [ ] Quét β₁ ∈ {0, 0.3, 0.5, 0.7} × β₂ ∈ {0.8, 0.95, 0.999}, kiểm tra ranh giới β₁ < √β₂; đo cosine c giữa gradient hai frame liên tiếp (C-H2)
 - [ ] Tìm và kiểm tra trích dẫn cho điều kiện β₁ < √β₂
 - [ ] Bổ sung log per-step: |g|, v̂, m̂, cosine giữa gradient liên tiếp, theo nhóm Gaussian (mới / trưởng thành / quay lại)

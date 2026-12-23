@@ -5,7 +5,7 @@ GPU runs are long (RTX 4050: tens of minutes per scene × seeds). The paper numb
 
 **Step 0 (CPU, seconds):** `python paper_repro/check_numbers.py` recomputes the headline numbers from the frozen JSON and checks that `main.tex` and `README.md` contain them (and none of the superseded values).
 
-**Steps-regime version (2026-11-12).** The default optimizer of the steps regime changed from v1 (Adam (0.5, 0.8), lr x6) to v2 (Adam (0.5, 0.999), lr x3); see `src/control/time_budget.py` and `docs/a/C · Lý thuyết optimizer.md` (C.1c). Every result frozen before that date (engine, retention, controllers, MonoGS hybrid tables) was produced with v1: reproduce them with `A3DGS_STEPS_REGIME=v1 bash paper_repro/reproduce.sh <target>`. New v2 results: `results/controllers/retention_640_v2/` (`experiments/run_v2_main.sh`, calibrated controller `experiments/run_v2_auto.sh`), `results/baselines/monogs_hybrid_v2/` (`experiments/run_monogs_hybrid_v2.sh`), optimizer grid `results/controllers/beta_replay_dev/` (`experiments/run_beta_lr_sweep.py`); `make_engine.py` turns them into the `engVTwo*`, `engGrid*` and `engHybVTwo*` macros.
+**Steps-regime version (2026-11-12).** The default optimizer of the steps regime changed from v1 (Adam (0.5, 0.8), lr x6) to v2 (Adam (0.5, 0.999), lr x3); see `src/control/time_budget.py` and `docs/a/C · Lý thuyết optimizer.md` (C.1c). Every result frozen before that date (engine, retention, controllers, MonoGS hybrid tables) was produced with v1: reproduce them with `A3DGS_STEPS_REGIME=v1 bash paper_repro/reproduce.sh <target>`. New v2 results: `results/controllers/retention_640_v2/` (`experiments/launch/run_v2_main.sh`, calibrated controller `experiments/launch/run_v2_auto.sh`), `results/baselines/monogs_hybrid_v2/` (`experiments/launch/run_monogs_hybrid_v2.sh`), optimizer grid `results/controllers/beta_replay_dev/` (`experiments/run/run_beta_lr_sweep.py`); `make_engine.py` turns them into the `engVTwo*`, `engGrid*` and `engHybVTwo*` macros.
 
 | Paper item | Result bundle | Command(s) (run from repo root) | Status |
 |---|---|---|---|
@@ -29,7 +29,7 @@ GPU runs are long (RTX 4050: tens of minutes per scene × seeds). The paper numb
 "Pinned" means the command line was taken from the script's own argument parser or the paper's reproducibility paragraph; it was **not** re-executed during the 2026-11-06 cleanup (GPU time).
 Remaining unpinned items: the two `*_8seed.json` merges, and Fig. 5 (`gen_qual_fig_v4.py`), which were not traced to a recorded command.
 
-Scripts moved out of `experiments/` into `research_archive/` during the cleanup are those that nothing in the paper, tests, or result manifests references; moving them does not change any frozen artifact.
+Exploratory scripts that nothing in the paper or tests references were removed on 2026-12-23 (git history up to `ec628d6`); no frozen artifact changed.
 
 ## Known provenance gap
 
