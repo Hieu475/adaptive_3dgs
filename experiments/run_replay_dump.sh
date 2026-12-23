@@ -4,7 +4,7 @@
 # Existing result JSONs in the out dir are skipped, so re-running resumes. About 10-15 min per sequence and condition on the RTX 4050.
 cd ~/Documents/external/MonoGS
 export PYTHONPATH=$PWD:$HOME/Documents/adaptive_3dgs
-OUT=~/Documents/adaptive_3dgs/results/baselines/monogs_replay
+OUT=${OUT:-$HOME/Documents/adaptive_3dgs/results/baselines/monogs_replay}
 SCENES=("$@"); [ ${#SCENES[@]} -eq 0 ] && SCENES=(fr1_desk fr3_sitting_static fr1_rpy)
 for sc in "${SCENES[@]}"; do
   echo "== $sc"

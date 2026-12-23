@@ -1,0 +1,18 @@
+# Minimal environment for the adaptive_3dgs mapper (src/, experiments/run/, paper_repro/).
+# Pinned to the versions used for all laptop results (RTX 4050, CUDA 12.8 wheels, Python 3.12).
+# Install:  bash env/setup_env.sh   (creates conda env `a3dgs`)
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+gsplat==1.5.3
+numpy==2.2.6
+scipy==1.13.1
+opencv-python==4.12.0.88
+PyYAML==6.0.3
+lpips==0.1.4
+torchmetrics==1.9.0
+matplotlib==3.11.1
+pandas==3.0.5
+scikit-learn==1.9.0
+Pillow==12.3.0
+imageio==2.34.1
+tqdm==4.70.0

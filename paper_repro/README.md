@@ -5,6 +5,8 @@ GPU runs are long (RTX 4050: tens of minutes per scene × seeds). The paper numb
 
 **Step 0 (CPU, seconds):** `python paper_repro/check_numbers.py` recomputes the headline numbers from the frozen JSON and checks that `main.tex` and `README.md` contain them (and none of the superseded values).
 
+**Steps-regime version (2026-11-12).** The default optimizer of the steps regime changed from v1 (Adam (0.5, 0.8), lr x6) to v2 (Adam (0.5, 0.999), lr x3); see `src/control/time_budget.py` and `docs/a/C · Lý thuyết optimizer.md` (C.1c). Every result frozen before that date (engine, retention, controllers, MonoGS hybrid tables) was produced with v1: reproduce them with `A3DGS_STEPS_REGIME=v1 bash paper_repro/reproduce.sh <target>`. New v2 results: `results/controllers/retention_640_v2/` (`experiments/run_v2_main.sh`, calibrated controller `experiments/run_v2_auto.sh`), `results/baselines/monogs_hybrid_v2/` (`experiments/run_monogs_hybrid_v2.sh`), optimizer grid `results/controllers/beta_replay_dev/` (`experiments/run_beta_lr_sweep.py`); `make_engine.py` turns them into the `engVTwo*`, `engGrid*` and `engHybVTwo*` macros.
+
 | Paper item | Result bundle | Command(s) (run from repo root) | Status |
 |---|---|---|---|
 | Tab. 1 main benchmark, Figs. 2–3 | `results/dilution/rerun_paper1/main/` | `bash paper_repro/reproduce.sh main` (from tag `paper-rerun-1`), then `tables`, `figs` | executed 2026-11 from the tagged commit; `SOURCE.txt` records the commit |

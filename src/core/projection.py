@@ -115,11 +115,13 @@ def compute_2d_covariance(
     W = extrinsics[:3, :3]  # (3, 3)
     J = compute_projection_jacobian(points_cam, intrinsics)  # (N, 2, 3)
     
-    # T = J @ W  -> (N, 2, 3)
-    T = torch.bmm(J, W.unsqueeze(0).expand(cov3D.shape[0], -1, -1))  # (N, 2, 3)
+    # T = J @ W  -> (N, 2, 3); a single (N*2, 3) x (3, 3) GEMM instead of N batched 3x3 GEMMs
+    T = (J.reshape(-1, 3) @ W).reshape(-1, 2, 3)
     
-    # Σ₂D = T @ Σ₃D @ Tᵀ  -> (N, 2, 2)
-    cov2D = torch.bmm(torch.bmm(T, cov3D), T.transpose(1, 2))
+    # Σ₂D = T @ Σ₃D @ Tᵀ  -> (N, 2, 2), as broadcast products (cuBLAS batched GEMM on millions of tiny
+    # matrices is slow; same arithmetic as covariance_from_rotation_scale in gaussian_repr.py)
+    TS = (T.unsqueeze(-1) * cov3D.unsqueeze(-3)).sum(-2)          # (N, 2, 3): TS_ik = sum_j T_ij S_jk
+    cov2D = (TS.unsqueeze(-2) * T.unsqueeze(-3)).sum(-1)          # (N, 2, 2): sum_k TS_ik T_lk
     
     # Add small regularization for numerical stability
     cov2D[:, 0, 0] = cov2D[:, 0, 0] + 0.3

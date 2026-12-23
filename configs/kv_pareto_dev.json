@@ -1,0 +1,71 @@
+{
+ "source": "results/controllers/retention_640_v2/dev",
+ "steps_regime": "v2",
+ "note": "4 dev scenes, 640x480, RTX 4050 laptop, steps regime v2. Ranking by held-out final-map PSNR only; times are informational (the controller uses gpu_profile.json costs). Regenerate after new dev sweeps.",
+ "options": [
+  {
+   "cond": "k3_jr3b",
+   "K": 3,
+   "V": 3,
+   "heldout_final_psnr": 26.672,
+   "laptop_ms_640x480": 112.1,
+   "n_runs": 4
+  },
+  {
+   "cond": "k3_jrb",
+   "K": 3,
+   "V": 2,
+   "heldout_final_psnr": 26.081,
+   "laptop_ms_640x480": 93.5,
+   "n_runs": 4
+  },
+  {
+   "cond": "k2_jr3b",
+   "K": 2,
+   "V": 3,
+   "heldout_final_psnr": 25.431,
+   "laptop_ms_640x480": 73.6,
+   "n_runs": 4
+  },
+  {
+   "cond": "k2_jr2b",
+   "K": 2,
+   "V": 2,
+   "heldout_final_psnr": 25.148,
+   "laptop_ms_640x480": 64.3,
+   "n_runs": 4
+  },
+  {
+   "cond": "k3_jr1b",
+   "K": 3,
+   "V": 1,
+   "heldout_final_psnr": 25.059,
+   "laptop_ms_640x480": 74.2,
+   "n_runs": 4
+  },
+  {
+   "cond": "k2_jr1b",
+   "K": 2,
+   "V": 1,
+   "heldout_final_psnr": 24.23,
+   "laptop_ms_640x480": 56.3,
+   "n_runs": 4
+  },
+  {
+   "cond": "k3",
+   "K": 3,
+   "V": 0,
+   "heldout_final_psnr": 21.876,
+   "laptop_ms_640x480": 58.2,
+   "n_runs": 4
+  },
+  {
+   "cond": "k2",
+   "K": 2,
+   "V": 0,
+   "heldout_final_psnr": 21.751,
+   "laptop_ms_640x480": 46.9,
+   "n_runs": 4
+  }
+ ]
+}

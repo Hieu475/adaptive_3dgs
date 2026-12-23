@@ -1,0 +1,226 @@
+diff --git a/gaussian_splatting/scene/gaussian_model.py b/gaussian_splatting/scene/gaussian_model.py
+index b1c0303..d456ab7 100644
+--- a/gaussian_splatting/scene/gaussian_model.py
++++ b/gaussian_splatting/scene/gaussian_model.py
+@@ -280,7 +280,12 @@ class GaussianModel:
+             },
+         ]
+ 
+-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
++        import os as _os  # local patch: environment overrides for the optimizer study
++        _betas = tuple(float(x) for x in _os.environ.get("MONOGS_BETAS", "0.9,0.999").split(","))
++        self._lr_mult = float(_os.environ.get("MONOGS_LR_MULT", "1"))
++        for _g in l:
++            _g["lr"] = _g["lr"] * self._lr_mult
++        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15, betas=_betas)
+         self.xyz_scheduler_args = get_expon_lr_func(
+             lr_init=training_args.position_lr_init * self.spatial_lr_scale,
+             lr_final=training_args.position_lr_final * self.spatial_lr_scale,
+@@ -306,6 +311,7 @@ class GaussianModel:
+                     max_steps=self.max_steps,
+                 )
+ 
++                lr = lr * getattr(self, "_lr_mult", 1.0)
+                 param_group["lr"] = lr
+                 return lr
+ 
+diff --git a/slam.py b/slam.py
+index 5f6ecc3..f6d0634 100644
+--- a/slam.py
++++ b/slam.py
+@@ -1,9 +1,11 @@
+ import os
++import os
+ import sys
+ import time
+ from argparse import ArgumentParser
+ from datetime import datetime
+ 
++import numpy as np
+ import torch
+ import torch.multiprocessing as mp
+ import yaml
+@@ -140,6 +142,16 @@ class SLAM:
+                 kf_indices=kf_indices,
+                 iteration="before_opt",
+             )
++            if os.environ.get("MONOGS_EXTRA_ATE"):  # local patch: ATE over every 5th tracked frame (all frames, not only keyframes)
++                from utils.eval_utils import evaluate_evo
++                _cams = self.frontend.cameras
++                _ids = sorted(_cams)[::5]
++                def _pose(R, T):
++                    m = np.eye(4); m[:3, :3] = R.cpu().numpy(); m[:3, 3] = T.cpu().numpy(); return np.linalg.inv(m)
++                _est = [_pose(_cams[i].R, _cams[i].T) for i in _ids]
++                _gt = [_pose(_cams[i].R_gt, _cams[i].T_gt) for i in _ids]
++                _pd = os.path.join(self.save_dir, "plot"); os.makedirs(_pd, exist_ok=True)
++                print("EXTRA_ATE_EVERY5", evaluate_evo(_gt, _est, _pd, "all5"), flush=True)
+             columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
+             metrics_table = wandb.Table(columns=columns)
+             metrics_table.add_data(
+diff --git a/submodules/diff-gaussian-rasterization b/submodules/diff-gaussian-rasterization
+--- a/submodules/diff-gaussian-rasterization
++++ b/submodules/diff-gaussian-rasterization
+@@ -1 +1 @@
+-Subproject commit 43e21bff91cd24986ee3dd52fe0bb06952e50ec7
++Subproject commit 43e21bff91cd24986ee3dd52fe0bb06952e50ec7-dirty
+diff --git a/submodules/simple-knn b/submodules/simple-knn
+--- a/submodules/simple-knn
++++ b/submodules/simple-knn
+@@ -1 +1 @@
+-Subproject commit 44f764299fa305faf6ec5ebd99939e0508331503
++Subproject commit 44f764299fa305faf6ec5ebd99939e0508331503-dirty
+diff --git a/utils/dataset.py b/utils/dataset.py
+index 47e33f0..38ea76a 100644
+--- a/utils/dataset.py
++++ b/utils/dataset.py
+@@ -52,7 +52,7 @@ class TUMParser:
+         self.n_img = len(self.color_paths)
+ 
+     def parse_list(self, filepath, skiprows=0):
+-        data = np.loadtxt(filepath, delimiter=" ", dtype=np.unicode_, skiprows=skiprows)
++        data = np.loadtxt(filepath, delimiter=" ", dtype=str, skiprows=skiprows)
+         return data
+ 
+     def associate_frames(self, tstamp_image, tstamp_depth, tstamp_pose, max_dt=0.08):
+@@ -100,6 +100,8 @@ class TUMParser:
+             if t1 - t0 > 1.0 / frame_rate:
+                 indicies += [i]
+ 
++        if os.environ.get('MONOGS_MAX_FRAMES'):  # local patch: cap the sequence length
++            indicies = indicies[: int(os.environ['MONOGS_MAX_FRAMES'])]
+         self.color_paths, self.poses, self.depth_paths, self.frames = [], [], [], []
+ 
+         for ix in indicies:
+diff --git a/utils/eval_utils.py b/utils/eval_utils.py
+index cf5a6b5..0c284af 100644
+--- a/utils/eval_utils.py
++++ b/utils/eval_utils.py
+@@ -26,9 +26,10 @@ def evaluate_evo(poses_gt, poses_est, plot_dir, label, monocular=False):
+     ## Plot
+     traj_ref = PosePath3D(poses_se3=poses_gt)
+     traj_est = PosePath3D(poses_se3=poses_est)
+-    traj_est_aligned = trajectory.align_trajectory(
+-        traj_est, traj_ref, correct_scale=monocular
+-    )
++    # local patch for evo >= 1.3x: align in place on a copy
++    import copy
++    traj_est_aligned = copy.deepcopy(traj_est)
++    traj_est_aligned.align(traj_ref, correct_scale=monocular)
+ 
+     ## RMSE
+     pose_relation = metrics.PoseRelation.translation_part
+diff --git a/utils/slam_backend.py b/utils/slam_backend.py
+index 9a901e4..1462312 100644
+--- a/utils/slam_backend.py
++++ b/utils/slam_backend.py
+@@ -48,7 +48,8 @@ class BackEnd(mp.Process):
+         self.init_gaussian_extent = (
+             self.cameras_extent * self.config["Training"]["init_gaussian_extent"]
+         )
+-        self.mapping_itr_num = self.config["Training"]["mapping_itr_num"]
++        import os as _os
++        self.mapping_itr_num = int(_os.environ.get("MONOGS_MAP_ITERS", self.config["Training"]["mapping_itr_num"]))
+         self.gaussian_update_every = self.config["Training"]["gaussian_update_every"]
+         self.gaussian_update_offset = self.config["Training"]["gaussian_update_offset"]
+         self.gaussian_th = self.config["Training"]["gaussian_th"]
+@@ -310,17 +311,23 @@ class BackEnd(mp.Process):
+                 self.keyframe_optimizers.step()
+                 self.keyframe_optimizers.zero_grad(set_to_none=True)
+                 # Pose update
++                import os as _os
++                _gt = bool(_os.environ.get("MONOGS_GT_POSES"))  # local patch: keep ground-truth poses fixed
+                 for cam_idx in range(min(frames_to_optimize, len(current_window))):
+                     viewpoint = viewpoint_stack[cam_idx]
+                     if viewpoint.uid == 0:
+                         continue
++                    if _gt:
++                        viewpoint.cam_rot_delta.data.fill_(0); viewpoint.cam_trans_delta.data.fill_(0)
++                        continue
+                     update_pose(viewpoint)
+         return gaussian_split
+ 
+     def color_refinement(self):
+         Log("Starting color refinement")
+ 
+-        iteration_total = 26000
++        import os as _os
++        iteration_total = int(_os.environ.get('MONOGS_REFINE_ITERS', 26000))
+         for iteration in tqdm(range(1, iteration_total + 1)):
+             viewpoint_idx_stack = list(self.viewpoints.keys())
+             viewpoint_cam_idx = viewpoint_idx_stack.pop(
+diff --git a/utils/slam_frontend.py b/utils/slam_frontend.py
+index 747d0f3..0507923 100644
+--- a/utils/slam_frontend.py
++++ b/utils/slam_frontend.py
+@@ -128,6 +128,12 @@ class FrontEnd(mp.Process):
+     def tracking(self, cur_frame_idx, viewpoint):
+         prev = self.cameras[cur_frame_idx - self.use_every_n_frames]
+         viewpoint.update_RT(prev.R, prev.T)
++        import os as _os
++        if _os.environ.get("MONOGS_GT_POSES"):  # local patch: mapping-only comparison with ground-truth poses
++            viewpoint.update_RT(viewpoint.R_gt, viewpoint.T_gt)
++            render_pkg = render(viewpoint, self.gaussians, self.pipeline_params, self.background)
++            self.median_depth = get_median_depth(render_pkg["depth"], render_pkg["opacity"])
++            return render_pkg
+ 
+         opt_params = []
+         opt_params.append(
+@@ -307,6 +313,8 @@ class FrontEnd(mp.Process):
+ 
+         for kf_id, kf_R, kf_T in keyframes:
+             self.cameras[kf_id].update_RT(kf_R.clone(), kf_T.clone())
++        if getattr(self, "_a3dgs_plugin", None) is not None:   # local patch: refined keyframe poses -> plug-in
++            self._a3dgs_plugin.on_poses_updated(self.cameras, [k[0] for k in keyframes])
+ 
+     def cleanup(self, cur_frame_idx):
+         self.cameras[cur_frame_idx].clean()
+@@ -329,6 +337,18 @@ class FrontEnd(mp.Process):
+         tic = torch.cuda.Event(enable_timing=True)
+         toc = torch.cuda.Event(enable_timing=True)
+ 
++        import os as _os
++        plugin = None
++        if _os.environ.get("MONOGS_A3DGS"):  # local patch: our mapper as a plug-in rendering map (adaptive_3dgs)
++            import sys as _sys
++            _sys.path.insert(0, _os.environ.get("MONOGS_A3DGS_REPO", _os.path.expanduser("~/Documents/adaptive_3dgs")))
++            from experiments.run.monogs_plugin import A3DGSPlugin
++            _scene = _os.path.basename(_os.path.normpath(self.config["Dataset"]["dataset_path"]))
++            plugin = A3DGSPlugin(self.dataset.height, self.dataset.width, self.dataset.fx, self.dataset.fy,
++                                 self.dataset.cx, self.dataset.cy, _scene)
++            _plugin_t = [0.0]
++        self._a3dgs_plugin = plugin
++
+         while True:
+             if self.q_vis2main.empty():
+                 if self.pause:
+@@ -345,6 +365,10 @@ class FrontEnd(mp.Process):
+             if self.frontend_queue.empty():
+                 tic.record()
+                 if cur_frame_idx >= len(self.dataset):
++                    if plugin is not None:
++                        plugin.finalize(self.cameras, _os.environ.get("MONOGS_A3DGS_OUT", "results_a3dgs"),
++                                        extra={"plugin_s_total": _plugin_t[0], "n_frames": cur_frame_idx},
++                                        kf_indices=list(self.kf_indices))
+                     if self.save_results:
+                         eval_ate(
+                             self.cameras,
+@@ -380,6 +404,8 @@ class FrontEnd(mp.Process):
+ 
+                 if self.reset:
+                     self.initialize(cur_frame_idx, viewpoint)
++                    if plugin is not None:
++                        plugin.on_frame(cur_frame_idx, viewpoint)
+                     self.current_window.append(cur_frame_idx)
+                     cur_frame_idx += 1
+                     continue
+@@ -390,6 +416,10 @@ class FrontEnd(mp.Process):
+ 
+                 # Tracking
+                 render_pkg = self.tracking(cur_frame_idx, viewpoint)
++                if plugin is not None:
++                    _t0 = time.perf_counter()
++                    plugin.on_frame(cur_frame_idx, viewpoint)
++                    torch.cuda.synchronize(); _plugin_t[0] += time.perf_counter() - _t0
+ 
+                 current_window_dict = {}
+                 current_window_dict[self.current_window[0]] = self.current_window[1:]

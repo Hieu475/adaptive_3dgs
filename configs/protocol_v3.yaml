@@ -1,0 +1,64 @@
+# Protocol v3 — evaluation protocol for the ICCV 2027 paper (docs/a, Hướng A, P1).
+# Shared by every system (ours, MonoGS, SplaTAM, baselines). Change only with a version bump.
+
+protocol_version: "3.0.0"
+
+held_out:
+  every: 5                 # frames with index % 5 == 0 (index > 0) are never mapped (MonoGS evaluation grid)
+  mode: tracked_not_mapped # held-out frames go through the tracker but never enter mapping / keyframes
+  metric_on: final_map     # render the FINAL map at held-out poses; next-frame ("causal") PSNR is secondary only
+
+poses:
+  modes: [ground_truth, tracked]   # GT isolates mapping; tracked = full system. Report both.
+
+metrics:
+  image: [psnr, ssim, lpips]       # lpips: VGG backbone (src/evaluation, experiments/run/replay_metrics.py)
+  depth: [depth_l1_cm]
+  trajectory: ate_rmse_cm          # Umeyama-aligned RMSE of camera centers
+  cost: [end_to_end_ms_per_frame, mapping_ms_per_keyframe, peak_vram_mb, n_gaussians_final]
+  statistics:
+    seeds: 3                       # systems with randomness; 1 run for deterministic baselines
+    per_scene: true                # report wins/losses per scene
+    ci: bootstrap_over_scenes      # 95%, 10k resamples; paired Wilcoxon as a check
+
+latency:
+  definition: end_to_end_ms_per_frame   # wall-clock of the whole sequence / number of frames, on ONE GPU
+  same_gpu_only: true                   # never compare times measured on different GPUs
+  targets_relative: [0.5, 1.0, 1.5]     # T = t_rel * frame time of the original system on that GPU
+
+evaluator:
+  render_check_max_db: 0.1         # shared-evaluator render vs the system's own render, same map and pose
+  render_one_frame_at_a_time: true # fits 6 GB laptop and large GPUs alike
+
+hardware:
+  development: "RTX 4050 Laptop 6 GB"   # all design, tuning (dev scenes only) and integration
+  final_runs: rented_gpu                # frozen code (tag iccv27-freeze); only crash/environment fixes allowed
+  calibration: experiments/run/calibrate_gpu.py   # once per GPU and resolution -> results/gpu_profiles/<gpu>.json
+
+datasets:
+  dev:      # the ONLY scenes used for tuning
+    - tum_fr1_desk
+    - tum_fr3_structure_texture_near
+    - replica_room1
+    - replica_office2
+  laptop:   # development runs
+    tum: {resolution: [640, 480], sequences: full}
+    replica_nice: {resolution: [600, 340], frames: subset}   # full 1200x680 x 2000 frames only on the rented GPU
+  final:    # rented GPU, frozen code
+    replica_nice:
+      path: datasets/Replica_nice   # NICE-SLAM version (scripts/fetch/download_replica.sh), depth scale 6553.5
+      resolution: [1200, 680]
+      scenes: [room0, room1, room2, office0, office1, office2, office3, office4]
+    tum:
+      resolution: [640, 480]
+      sequences: [rgbd_dataset_freiburg1_desk, rgbd_dataset_freiburg2_xyz, rgbd_dataset_freiburg3_long_office_household,
+                  rgbd_dataset_freiburg1_rpy, rgbd_dataset_freiburg3_sitting_static]
+    scannet:   # clean test set: never opened before the freeze, run exactly once
+      resolution: [640, 480]
+      scenes: [scene0000_00, scene0059_00, scene0106_00, scene0169_00, scene0181_00, scene0207_00]
+  manifest: results/protocol_v3_manifest.json   # frame lists + sha256 of held-out index lists (write once)
+
+systems:
+  required: [ours, monogs, splatam, gs_icp_slam, rtg_slam]
+  optional: [loopsplat, gaussian_slam, cartgs, eligsir]
+  columns_per_host: [original, original_more_iterations_same_latency, original_plus_our_backend]

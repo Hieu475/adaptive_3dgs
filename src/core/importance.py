@@ -34,6 +34,7 @@ class Tier(IntEnum):
     D = 3  # Outlier / zero contribution - prune candidate
 
 
+
 def robust_normalize(
     tensor: torch.Tensor,
     p_low: float = 0.05,
@@ -201,6 +202,7 @@ class GaussianImportanceEstimator:
         visibility_mask: torch.Tensor,
         positions: torch.Tensor,
         screen_areas: Optional[torch.Tensor] = None,
+        count_mask: Optional[torch.Tensor] = None,
     ):
         """Update running statistics with current frame observations.
         
@@ -249,9 +251,16 @@ class GaussianImportanceEstimator:
         # Zero-contribution tracking for pruning (Point LII)
         # Decouple non-visibility from convergence:
         # A visible Gaussian with error < 1e-6 is well-converged and valuable, NOT lacking contribution.
-        no_contrib = ~visibility_mask
+        if count_mask is None:
+            # legacy: every Gaussian not visible in the current frame counts (out-of-view ones too), so on long
+            # sequences regions left for more than prune_patience frames are deleted
+            no_contrib = ~visibility_mask
+        else:
+            # count only Gaussians that could have been seen (count_mask: in the frustum and not behind the observed
+            # surface) but contributed nothing; out-of-view and occluded Gaussians keep their counter
+            no_contrib = count_mask & ~visibility_mask
         self._zero_contrib_frames[no_contrib] += 1
-        self._zero_contrib_frames[~no_contrib] = 0
+        self._zero_contrib_frames[visibility_mask] = 0
         
         self._screen_areas = screen_areas
         if hasattr(self, '_positions') and self._positions is not None:

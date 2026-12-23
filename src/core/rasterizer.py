@@ -230,8 +230,13 @@ def render(
     bg_color: Optional[torch.Tensor] = None,
     tile_size: int = 16,
     backend: Optional[str] = None,
+    quats: Optional[torch.Tensor] = None,
+    scales: Optional[torch.Tensor] = None,
 ) -> Dict[str, torch.Tensor]:
     """Full rendering pipeline: project → tile → sort → rasterize.
+
+    With `quats` (N,4, w-x-y-z, unnormalized) and `scales` (N,3) the gsplat backend builds the covariances inside its
+    CUDA kernels (forward and backward) and `cov3D` may be None.
     
     Args:
         means3D: (N, 3) Gaussian centers in world space
@@ -292,9 +297,9 @@ def render(
         try:
             renders, alphas, meta = gsplat.rasterization(
                 means=means3D,
-                quats=None,
-                scales=None,
-                covars=cov3D,
+                quats=quats,
+                scales=scales,
+                covars=None if quats is not None else cov3D,
                 opacities=opacities_1d,
                 colors=colors,
                 viewmats=viewmat,
@@ -450,11 +455,13 @@ def render(
 def render_multi(
     means3D: torch.Tensor, cov3D: torch.Tensor, colors: torch.Tensor, opacities: torch.Tensor,
     extrinsics: torch.Tensor, intrinsics: torch.Tensor, image_width: int, image_height: int,
+    quats: Optional[torch.Tensor] = None, scales: Optional[torch.Tensor] = None,
 ) -> list:
-    """Render the same Gaussians from V cameras in one gsplat call (extrinsics: (V,4,4)); returns V dicts like render()."""
+    """Render the same Gaussians from V cameras in one gsplat call (extrinsics: (V,4,4)); returns V dicts like render().
+    With quats/scales the covariances are built inside gsplat's kernels (cov3D may be None)."""
     import gsplat
     renders, alphas, _ = gsplat.rasterization(
-        means=means3D, quats=None, scales=None, covars=cov3D,
+        means=means3D, quats=quats, scales=scales, covars=None if quats is not None else cov3D,
         opacities=opacities.squeeze(-1) if opacities.ndim > 1 else opacities, colors=colors,
         viewmats=extrinsics, Ks=intrinsics.unsqueeze(0).expand(extrinsics.shape[0], 3, 3),
         width=image_width, height=image_height, near_plane=0.1, backgrounds=None, render_mode='RGB+D')

@@ -1,0 +1,19 @@
+inherit_from: "configs/rgbd/replica/base_config_half_local.yaml"
+# 600x340 copy of the NICE-SLAM sequence (adaptive_3dgs/experiments/make/make_replica_half.py): same input as our mapper
+Dataset:
+  dataset_path: "datasets/replica_half/room1/"
+  single_thread: True
+  Calibration:
+    fx: 300.0
+    fy: 300.0
+    cx: 299.75
+    cy: 169.75
+    k1: 0.0
+    k2: 0.0
+    p1: 0.0
+    p2: 0.0
+    k3: 0.0
+    width: 600
+    height: 340
+    depth_scale: 6553.5
+    distorted: False
