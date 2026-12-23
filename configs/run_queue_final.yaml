@@ -1,0 +1,163 @@
+note: 'DRAFT queue for the rented GPU (docs/a A.4, Giai đoạn 2). est_hours are rough laptop-based guesses: re-estimate after the smoke jobs (python experiments/run_queue.py configs/run_queue_final.yaml
+  --plan). --gpu_profile auto reads results/gpu_profiles/<this gpu>.json written by the calib jobs. P5 jobs (full MonoGS backend integration, SplaTAM, baselines, ScanNet) are added once that code exists; ScanNet
+  runs exactly once after the iccv27-freeze tag.'
+sync: null
+jobs:
+- id: calib_640x480
+  est_hours: 0.15
+  env: a3dgs
+  cmd: python experiments/run/calibrate_gpu.py --H 480 --W 640 --scene tum_fr1_desk
+- id: calib_600x340
+  est_hours: 0.15
+  env: a3dgs
+  cmd: python experiments/run/calibrate_gpu.py --H 340 --W 600 --scene replicanice_room1
+- id: calib_1200x680
+  est_hours: 0.15
+  env: a3dgs
+  cmd: python experiments/run/calibrate_gpu.py --H 680 --W 1200 --scene replicanice_room1
+- id: smoke_tum_fr1_desk
+  est_hours: 0.1
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr1_desk --conds orig auto --t_rel 1.0 --gpu_profile auto --n_frames 150 --H 480 --W 640 --out_dir results/rented/smoke
+- id: replica_room0
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_room0 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_room0_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_room0 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_room1
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_room1 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_room1_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_room1 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_room2
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_room2 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_room2_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_room2 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_office0
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_office0 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_office0_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_office0 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_office1
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_office1 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_office1_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_office1 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_office2
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_office2 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_office2_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_office2 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_office3
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_office3 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_office3_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_office3 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: replica_office4
+  est_hours: 1.5
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes replicanice_office4 --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto --out_dir results/rented/replica_r1.0
+- id: replica_office4_r0.5_r1.5
+  est_hours: 1.5
+  env: a3dgs
+  cmd: bash -c 'for r in 0.5 1.5; do python experiments/run/run_retention.py --scenes replicanice_office4 --conds orig auto --t_rel $r --seeds 42 43 44 --n_frames 2000 --H 680 --W 1200 --gpu_profile auto
+    --out_dir results/rented/replica_r$r; done'
+- id: tum_tum_fr1_desk
+  est_hours: 0.6
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr1_desk --stream --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 100000 --H 480 --W 640 --gpu_profile auto --out_dir results/rented/tum_r1.0
+- id: tum_tum_fr2_xyz
+  est_hours: 0.6
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr2_xyz --stream --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 100000 --H 480 --W 640 --gpu_profile auto --out_dir results/rented/tum_r1.0
+- id: tum_tum_fr3_long_office
+  est_hours: 0.6
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr3_long_office --stream --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 100000 --H 480 --W 640 --gpu_profile auto --out_dir
+    results/rented/tum_r1.0
+- id: tum_tum_fr1_rpy
+  est_hours: 0.6
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr1_rpy --stream --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 100000 --H 480 --W 640 --gpu_profile auto --out_dir results/rented/tum_r1.0
+- id: tum_tum_fr3_sitting_static
+  est_hours: 0.6
+  env: a3dgs
+  cmd: python experiments/run/run_retention.py --scenes tum_fr3_sitting_static --stream --conds orig auto --t_rel 1.0 --seeds 42 43 44 --n_frames 100000 --H 480 --W 640 --gpu_profile auto --out_dir
+    results/rented/tum_r1.0
+- id: monogs_hybrid_fr1_desk_s42
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_desk_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 42 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr1_desk_s43
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_desk_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 43 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr1_desk_s44
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_desk_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 44 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr2_xyz_s42
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr2_xyz_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 42 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr2_xyz_s43
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr2_xyz_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 43 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr2_xyz_s44
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr2_xyz_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 44 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr1_rpy_s42
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_rpy_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 42 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr1_rpy_s43
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_rpy_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 43 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr1_rpy_s44
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr1_rpy_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 44 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr3_sitting_static_s42
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr3_sitting_static_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 42 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr3_sitting_static_s43
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr3_sitting_static_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 43 --out_dir results/rented/monogs_hybrid
+- id: monogs_hybrid_fr3_sitting_static_s44
+  est_hours: 0.5
+  env: monogs
+  cmd: python experiments/run/run_monogs_hybrid.py --monogs ../external/MonoGS --config configs/rgbd/tum/fr3_sitting_static_local.yaml --conds orig k3_jr3b --n_frames 100000 --seed 44 --out_dir results/rented/monogs_hybrid

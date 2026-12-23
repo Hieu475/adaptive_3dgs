@@ -572,6 +572,85 @@ class OnlineReconstructionPipeline:
             depth = torch.nn.functional.interpolate(depth[None, None], size=(H, W), mode='nearest')[0, 0]
         return (rgb, depth, pose)
 
+    @staticmethod
+    def _se3_exp(delta: torch.Tensor) -> torch.Tensor:
+        """4x4 transform from a 6-vector (rotation axis-angle w, translation t); differentiable (Rodrigues)."""
+        w, t = delta[:3], delta[3:]
+        th2 = (w * w).sum()
+        th = torch.sqrt(th2 + 1e-12)
+        Wx = torch.zeros(3, 3, device=delta.device, dtype=delta.dtype)
+        Wx = Wx + torch.stack([torch.stack([0 * w[0], -w[2], w[1]]), torch.stack([w[2], 0 * w[0], -w[0]]),
+                               torch.stack([-w[1], w[0], 0 * w[0]])])
+        R = torch.eye(3, device=delta.device, dtype=delta.dtype) + (torch.sin(th) / th) * Wx + ((1 - torch.cos(th)) / (th2 + 1e-12)) * (Wx @ Wx)
+        T = torch.eye(4, device=delta.device, dtype=delta.dtype)
+        T = torch.cat([torch.cat([R, t[:, None]], 1), T[3:]], 0)
+        return T
+
+    @torch.no_grad()
+    def _pose_adam_step(self, key, grad: torch.Tensor, pr: dict) -> torch.Tensor:
+        """Step for one camera correction (6-vector); returns the increment to apply (already scaled by -lr).
+
+        pr['opt'] == 'rms': gradient scaled by a running RMS shared by all cameras and frames (beta 0.99), so the step is
+        proportional to the gradient relative to its typical size: nearly-correct poses move little (Adam's per-pose
+        normalization makes every early step ~lr regardless of the gradient, which acts as noise with few steps).
+        Otherwise: Adam with one state per camera key."""
+        if pr.get('opt') == 'rms':
+            st = getattr(self, '_pose_rms', None)
+            if st is None:
+                st = self._pose_rms = [torch.zeros(6, device=grad.device), 0]
+            st[1] += 1
+            st[0].mul_(0.99).addcmul_(grad, grad, value=0.01)
+            rms = (st[0] / (1 - 0.99 ** st[1])).sqrt()
+            lr = torch.tensor([pr.get('lr_rot', 3e-3)] * 3 + [pr.get('lr_trans', 1e-3)] * 3, device=grad.device)
+            return -lr * grad / (rms + 1e-12)
+        st = self._pose_adam.setdefault(key, [torch.zeros(6, device=grad.device), torch.zeros(6, device=grad.device), 0])
+        b1, b2 = 0.9, 0.999
+        st[2] += 1
+        st[0].mul_(b1).add_(grad, alpha=1 - b1)
+        st[1].mul_(b2).addcmul_(grad, grad, value=1 - b2)
+        mh = st[0] / (1 - b1 ** st[2]); vh = st[1] / (1 - b2 ** st[2])
+        lr = torch.tensor([pr.get('lr_rot', 3e-3)] * 3 + [pr.get('lr_trans', 1e-3)] * 3, device=grad.device)
+        return -lr * mh / (vh.sqrt() + 1e-8)
+
+    @torch.no_grad()
+    def _in_frustum_union(self, poses, W: int, H: int, margin: float = 0.15) -> torch.Tensor:
+        """(N,) True for Gaussians whose center projects inside any of the given cameras' images, enlarged by
+        `margin` of the image size on each side, in front of the camera. Gaussians outside every view cannot
+        contribute to those renders (up to splats straddling the border, covered by the margin)."""
+        pos = self.gaussian_model.positions.detach()
+        K = self.intrinsics.to(pos.dtype)
+        mu, mv = margin * W, margin * H
+        out = torch.zeros(pos.shape[0], dtype=torch.bool, device=pos.device)
+        for w2c in poses:
+            w2c = w2c.to(pos.dtype)
+            pc = pos @ w2c[:3, :3].T + w2c[:3, 3]
+            z = pc[:, 2]
+            zs = z.clamp(min=1e-6)
+            u = K[0, 0] * pc[:, 0] / zs + K[0, 2]
+            v = K[1, 1] * pc[:, 1] / zs + K[1, 2]
+            out |= (z > 0.05) & (u >= -mu) & (u < W + mu) & (v >= -mv) & (v < H + mv)
+        return out
+
+    @torch.no_grad()
+    def _in_view_unoccluded(self, depth: torch.Tensor, margin_m: float = 0.10) -> torch.Tensor:
+        """(N,) True for Gaussians whose center projects into the current image in front of the camera and not
+        behind the observed surface (camera depth <= observed depth + margin). Used by prune_mode='in_view' so
+        that only Gaussians which could have been seen, but contributed nothing, count toward pruning."""
+        pos = self.gaussian_model.positions.detach()
+        w2c = self.current_pose.to(pos.dtype)
+        pc = pos @ w2c[:3, :3].T + w2c[:3, 3]
+        z = pc[:, 2]
+        K = self.intrinsics.to(pos.dtype)
+        H, W = depth.shape[-2], depth.shape[-1]
+        zs = z.clamp(min=1e-6)
+        u = (K[0, 0] * pc[:, 0] / zs + K[0, 2]).round().long()
+        v = (K[1, 1] * pc[:, 1] / zs + K[1, 2]).round().long()
+        inside = (z > 0.05) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        d_obs = torch.zeros_like(z)
+        d_obs[inside] = depth.reshape(H, W)[v[inside], u[inside]].to(z.dtype)
+        # pixels without valid depth cannot prove occlusion: treat as visible-able
+        return inside & ((d_obs <= 0) | (z <= d_obs + margin_m))
+
     def process_frame(
         self,
         rgb: torch.Tensor,
@@ -603,6 +682,7 @@ class OnlineReconstructionPipeline:
         if not hasattr(self, '_replay_buf'):
             import numpy as _np
             self._replay_buf, self._replay_seen = [], 0
+            self._pose_adam = {}
             self._replay_rng = _np.random.default_rng(int(self.config.get('seed', 0)))
         if self._repro_trace_enabled:
             self._repro_trace = []
@@ -651,24 +731,37 @@ class OnlineReconstructionPipeline:
             'use_fast_attribution',
             self.config.get('rendering', {}).get('backend', 'gsplat') == 'gsplat'
         )
+        # frustum_cull: the no-grad render of the current view and the per-Gaussian statistics only touch Gaussians
+        # inside the current frustum (plus a margin); the others cannot appear in this view and get zero statistics.
+        cull_idx = None
+        if self.config['rendering'].get('frustum_cull') and use_fast_attribution:
+            cull_idx = torch.where(self._in_frustum_union([self.current_pose], W, H,
+                                                          float(self.config['rendering'].get('frustum_margin', 0.15))))[0]
         with torch.no_grad():
-            cov3D = self.gaussian_model.build_covariance()
+            if cull_idx is not None:
+                cov3D = self.gaussian_model.build_covariance_subset(cull_idx)
+            else:
+                cov3D = self.gaussian_model.build_covariance()
             if self.gaussian_model.sh_degree > 0:
                 from src.core.rasterizer import _view_directions
                 current_dirs = _view_directions(self.gaussian_model.positions, self.current_pose)
             else:
                 current_dirs = None
             current_colors = self.gaussian_model.get_colors(current_dirs)
+            r_means = self.gaussian_model.positions
+            r_opac = self.gaussian_model.opacities.squeeze(-1)
+            if cull_idx is not None:
+                current_colors, r_means, r_opac = current_colors[cull_idx], r_means[cull_idx], r_opac[cull_idx]
 
             if use_fast_attribution:
                 renderer_backend = self.config.get('rendering', {}).get(
                     'backend', 'gsplat' if str(self.device).startswith('cuda') else 'reference'
                 )
                 render_result = rasterize_scene(
-                    means3D=self.gaussian_model.positions,
+                    means3D=r_means,
                     cov3D=cov3D,
                     colors=current_colors,
-                    opacities=self.gaussian_model.opacities.squeeze(-1),
+                    opacities=r_opac,
                     extrinsics=self.current_pose,
                     intrinsics=self.intrinsics,
                     image_width=W,
@@ -727,9 +820,9 @@ class OnlineReconstructionPipeline:
         
         if use_fast_attribution:
             gaussian_stats = compute_fast_gaussian_statistics(
-                means3D=self.gaussian_model.positions,
+                means3D=r_means,
                 cov3D=cov3D,
-                opacities=self.gaussian_model.opacities.squeeze(-1),
+                opacities=r_opac,
                 rendered_color=rendered_color,
                 rendered_depth=rendered_depth,
                 gt_color=rgb,
@@ -737,6 +830,13 @@ class OnlineReconstructionPipeline:
                 extrinsics=self.current_pose,
                 intrinsics=self.intrinsics,
             )
+            if cull_idx is not None:  # scatter the in-frustum statistics back to all N Gaussians (zero elsewhere)
+                full = {}
+                for k_, v_ in gaussian_stats.items():
+                    z_ = torch.zeros(N, dtype=v_.dtype, device=v_.device)
+                    z_[cull_idx] = v_
+                    full[k_] = z_
+                gaussian_stats = full
         else:
             gaussian_stats = compute_gaussian_statistics(
                 rendered_color=rendered_color,
@@ -768,6 +868,9 @@ class OnlineReconstructionPipeline:
         })
         
         # === 4. Importance Estimation ===
+        count_mask = None
+        if self.config.get('densification', {}).get('prune_mode', 'all') == 'in_view':
+            count_mask = self._in_view_unoccluded(depth)
         self.importance_estimator.update_statistics(
             depth_errors=per_gaussian_depth_err,
             color_errors=per_gaussian_color_err,
@@ -775,6 +878,7 @@ class OnlineReconstructionPipeline:
             visibility_mask=visibility_mask,
             positions=self.gaussian_model.positions.detach(),
             screen_areas=per_gaussian_screen_area,
+            count_mask=count_mask,
         )
         importance = self.importance_estimator.compute_importance()
         # Update Gaussian confidence from importance feedback
@@ -816,6 +920,13 @@ class OnlineReconstructionPipeline:
         else:
             color_thresh = dense_cfg['error_threshold_color'] * thresh_multiplier
             depth_thresh = dense_cfg['error_threshold_depth'] * thresh_multiplier
+        # Optional absolute floors: relative (mean + k*std) thresholds flag the worst pixels of every frame even when
+        # the map is already accurate, so a converged map keeps spawning max_new_per_frame Gaussians and grows without
+        # bound on long sequences. Floors stop spawning where the error is small in absolute terms.
+        if dense_cfg.get('thresh_floor_depth') is not None:
+            depth_thresh = max(float(depth_thresh), float(dense_cfg['thresh_floor_depth']))
+        if dense_cfg.get('thresh_floor_color') is not None:
+            color_thresh = max(float(color_thresh), float(dense_cfg['thresh_floor_color']))
 
         error_masks = compute_error_masks(
             color_err, depth_err, transmission,
@@ -1641,6 +1752,16 @@ class OnlineReconstructionPipeline:
             
             n_optimized = 0
             n_gaussians = self.gaussian_model.num_gaussians
+            # pose_refine: optimize a correction of the current camera (all steps) and of every replayed camera
+            # (joint steps) together with the map, as MonoGS refines keyframe poses in its window; replayed corrections
+            # are written back into the reservoir so stored keyframes improve over time.
+            pr_cfg = self.config.get('training', {}).get('pose_refine')
+            cur_delta = (torch.zeros(6, device=self.device, requires_grad=True)
+                         if pr_cfg and pr_cfg.get('current', True) else None)
+            if pr_cfg and not hasattr(self, '_pose_adam'):
+                self._pose_adam = {}
+            if pr_cfg:
+                self._pose_adam.pop('current', None)
             for step_i in range(n_micro_steps):
                 step_mask = (k_alloc > step_i) if (use_adaptive_k and k_alloc is not None) else optimize_mask
                 if not step_mask.any():
@@ -1689,9 +1810,14 @@ class OnlineReconstructionPipeline:
                 # past mapped frames instead of the current one, to keep earlier views fitted. Only used when
                 # every Gaussian is active, so no cached background is involved.
                 rp = self.config.get('training', {}).get('replay')
+                if self.config.get('training', {}).get('replay_off'):
+                    rp = None   # the time controller dropped replay (V=0)
                 replay_kf = None
-                if (rp and step_i > 0 and (step_i + 1) % int(rp.get('every', 3)) == 0 and self._replay_buf
-                        and bool(step_mask[:n_gaussians].all())):
+                # first_step_joint: with a single step per frame (the time controller can reach K=1 when the map is
+                # large) the legacy rule never replays; this option makes step 0 a joint step in that case.
+                first_joint = bool(rp and rp.get('joint') and rp.get('first_step_joint') and n_micro_steps == 1)
+                if (rp and (step_i > 0 or first_joint) and ((step_i + 1) % int(rp.get('every', 3)) == 0 or first_joint)
+                        and self._replay_buf and bool(step_mask[:n_gaussians].all())):
                     replay_kf = self._draw_replay(rp)
                 joint_kf = None
                 if replay_kf is not None and rp.get('joint'):
@@ -1699,21 +1825,47 @@ class OnlineReconstructionPipeline:
                     joint_kf = [replay_kf] + [self._draw_replay(rp) for _ in range(int(rp.get('joint', 1)) - 1)]
                     replay_kf = None
                 tgt_rgb, tgt_depth, tgt_pose = (replay_kf if replay_kf is not None else (rgb, depth, self.current_pose))
-                active_subset = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=tgt_pose)
+                # visible_subset: when every Gaussian is active, render and update only those inside the frustum of
+                # some camera used in this step, so the per-step cost follows the visible map, not the whole map.
+                vis_mode = bool(self.config.get('training', {}).get('visible_subset')) and bool(step_mask[:n_gaussians].all())
+                # native_quats: gsplat builds covariances from quaternions/scales in CUDA (only on the visible-subset
+                # paths, which never use the frozen-background cache)
+                native_q = vis_mode and bool(self.config['rendering'].get('native_quats'))
+                qkw = {}
+                if vis_mode:
+                    cams = [tgt_pose] + ([kf[2] for kf in joint_kf] if joint_kf is not None else [])
+                    vis_mask = self._in_frustum_union(cams, W, H, float(self.config['training'].get('visible_margin', 0.15)))
+                    active_subset = self.gaussian_model.get_optimization_subset(vis_mask, extrinsics=tgt_pose,
+                                                                                build_cov=not native_q)
+                else:
+                    active_subset = self.gaussian_model.get_optimization_subset(step_mask, extrinsics=tgt_pose)
                 
+                if native_q:
+                    qkw = {'quats': active_subset['quats'], 'scales': active_subset['scales']}
+                kf_deltas = []
+                cur_pose_eff = self.current_pose
+                if pr_cfg and vis_mode:
+                    if cur_delta is not None:
+                        cur_pose_eff = self._se3_exp(cur_delta) @ self.current_pose
+                        if replay_kf is None:
+                            tgt_pose = cur_pose_eff
+                    if joint_kf is not None and pr_cfg.get('replay', True):
+                        kf_deltas = [torch.zeros(6, device=self.device, requires_grad=True) for _ in joint_kf]
                 multi_out = None
-                if joint_kf is not None and rp.get('batched') and bool(active_subset.get('dense', False)):
+                if joint_kf is not None and rp.get('batched') and (bool(active_subset.get('dense', False)) or vis_mode):
                     from src.core.rasterizer import render_multi
                     multi_out = render_multi(
                         active_subset['means3D'], active_subset['cov3D'], active_subset['colors'], active_subset['opacities'],
-                        torch.stack([self.current_pose] + [kf[2] for kf in joint_kf]), self.intrinsics, W, H)
+                        torch.stack([cur_pose_eff] + [(self._se3_exp(d) @ kf[2]) if kf_deltas else kf[2]
+                                                      for kf, d in zip(joint_kf, kf_deltas or [None] * len(joint_kf))]),
+                        self.intrinsics, W, H, **qkw)
                     composite_opt = multi_out[0]
-                elif replay_kf is not None:
+                elif replay_kf is not None or vis_mode:
                     composite_opt = rasterize_scene(
                         means3D=active_subset['means3D'], cov3D=active_subset['cov3D'],
                         colors=active_subset['colors'], opacities=active_subset['opacities'],
                         extrinsics=tgt_pose, intrinsics=self.intrinsics, image_width=W, image_height=H,
-                        tile_size=self.config['rendering']['tile_size'], backend=renderer_backend)
+                        tile_size=self.config['rendering']['tile_size'], backend=renderer_backend, **qkw)
                 else:
                     composite_opt = self.bg_cache.composite_with_active(
                         active_subset=active_subset,
@@ -1768,6 +1920,16 @@ class OnlineReconstructionPipeline:
                         backward_only_event_start = torch.cuda.Event(enable_timing=True)
                         backward_only_event_start.record()
                     losses['total'].backward()
+                    if cur_delta is not None and cur_delta.grad is not None:
+                        with torch.no_grad():
+                            cur_delta += self._pose_adam_step('current', cur_delta.grad, pr_cfg)
+                            cur_delta.grad = None
+                    if kf_deltas:
+                        with torch.no_grad():
+                            for kf, d in zip(joint_kf, kf_deltas):
+                                if d.grad is not None and bool(torch.isfinite(d.grad).all()):
+                                    inc = self._pose_adam_step(id(kf[2]), d.grad, pr_cfg)
+                                    kf[2].copy_(self._se3_exp(inc) @ kf[2])   # stored reservoir pose, in place
                     if backward_only_event_start is not None:
                         backward_only_event_end = torch.cuda.Event(enable_timing=True)
                         backward_only_event_end.record()
@@ -1778,6 +1940,7 @@ class OnlineReconstructionPipeline:
                     if sync_stage_timing and str(self.device).startswith('cuda') and torch.cuda.is_available():
                         optimizer_step_event_start = torch.cuda.Event(enable_timing=True)
                         optimizer_step_event_start.record()
+                    self.optimizer.masked = bool(self.config.get('training', {}).get('adam_masked', False))
                     self.optimizer.step(active_idx=active_subset['indices'], dense=bool(active_subset.get('dense', False)))
                     if optimizer_step_event_start is not None:
                         optimizer_step_event_end = torch.cuda.Event(enable_timing=True)
@@ -1794,11 +1957,19 @@ class OnlineReconstructionPipeline:
                         (backward_event_start, backward_event_end))
                     
             self.optimizer.lr_scale = 1.0
+            if cur_delta is not None:
+                with torch.no_grad():
+                    self.current_pose = (self._se3_exp(cur_delta) @ self.current_pose).detach()
             self.optimizer.end_frame()
             opt_loss_val = losses['total'].item()
             rp_cfg = self.config.get('training', {}).get('replay')
             if rp_cfg and self.frame_count % int(rp_cfg.get('stride', 2)) == 0:
                 item = self._compress_replay(rgb.detach(), depth.detach(), self.current_pose.detach().clone(), rp_cfg)
+                # frame index -> stored pose tensor, so that an external pose optimizer (e.g. windowed bundle
+                # adjustment in the MonoGS hybrid) can correct stored keyframes in place
+                if not hasattr(self, '_replay_pose_ref'):
+                    self._replay_pose_ref = {}
+                self._replay_pose_ref[self.frame_count] = item[2]
                 self._replay_seen += 1
                 size = int(rp_cfg.get('size', 32))
                 if len(self._replay_buf) < size:
@@ -1920,7 +2091,12 @@ class OnlineReconstructionPipeline:
         # Evaluate the final map after optimization, spawn/prune, and compaction.
         # The pre-action render above is retained only for pre-update diagnostics.
         with torch.no_grad():
-            cov3D_post = self.gaussian_model.build_covariance()
+            post_idx = None
+            if self.config['rendering'].get('frustum_cull') and not self.config['rendering'].get('use_surface_aware_depth', False):
+                post_idx = torch.where(self._in_frustum_union([self.current_pose], W, H,
+                                                              float(self.config['rendering'].get('frustum_margin', 0.15))))[0]
+            cov3D_post = (self.gaussian_model.build_covariance_subset(post_idx) if post_idx is not None
+                          else self.gaussian_model.build_covariance())
             if self.gaussian_model.sh_degree > 0:
                 from src.core.rasterizer import _view_directions
                 post_dirs = _view_directions(self.gaussian_model.positions, self.current_pose)
@@ -1928,11 +2104,15 @@ class OnlineReconstructionPipeline:
                 post_dirs = None
             renderer_backend = self.config.get('rendering', {}).get(
                 'backend', 'gsplat' if str(self.device).startswith('cuda') else 'reference')
+            p_means, p_cols, p_opac = (self.gaussian_model.positions, self.gaussian_model.get_colors(post_dirs),
+                                       self.gaussian_model.opacities.squeeze(-1))
+            if post_idx is not None:
+                p_means, p_cols, p_opac = p_means[post_idx], p_cols[post_idx], p_opac[post_idx]
             post_render = rasterize_scene(
-                means3D=self.gaussian_model.positions,
+                means3D=p_means,
                 cov3D=cov3D_post,
-                colors=self.gaussian_model.get_colors(post_dirs),
-                opacities=self.gaussian_model.opacities.squeeze(-1),
+                colors=p_cols,
+                opacities=p_opac,
                 extrinsics=self.current_pose,
                 intrinsics=self.intrinsics,
                 image_width=W,

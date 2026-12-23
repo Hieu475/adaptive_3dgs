@@ -30,7 +30,7 @@ main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:12
 .legend{position:absolute;left:10px;bottom:10px;color:#ddd;font-size:11px;background:rgba(0,0,0,.45);padding:4px 8px;border-radius:6px;pointer-events:none;display:flex;gap:12px}
 .legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:5px;border-radius:2px}
 #loading{position:absolute;inset:0;display:grid;place-items:center;color:#ccc;background:rgba(0,0,0,.35);pointer-events:none}
-#loading[hidden]{display:none}
+#loading[hidden],.stats[hidden],.card[hidden]{display:none}
 .pair{display:grid;grid-template-columns:repeat(var(--cols,2),1fr);gap:1px;background:var(--line)}
 .pair figure{margin:0;position:relative;background:#000}
 .pair img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover}
@@ -43,7 +43,14 @@ main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:12
 .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
 .badge.held{border-color:var(--warn);color:var(--warn)}
 .badge.map{border-color:var(--ok);color:var(--ok)}
-#chartwrap{padding:8px 10px 6px}
+#chartwrap{padding:4px 10px 6px}
+.tabs{display:flex;gap:4px;padding:8px 10px 0;flex-wrap:wrap}
+.tabs button{padding:2px 9px;font-size:12px}
+#mtable{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}
+#mtable th,#mtable td{padding:5px 10px;text-align:right;border-bottom:1px solid var(--line)}
+#mtable th:first-child,#mtable td:first-child{text-align:left}
+#mtable th{color:var(--mut);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+#mtable td.best{font-weight:650;color:var(--ok)}
 #chart{width:100%;height:150px;display:block;cursor:pointer}
 .note{color:var(--mut);font-size:12px;padding:0 10px 10px}
 footer.ctl{display:flex;align-items:center;gap:10px;padding:6px 16px 16px}
@@ -87,11 +94,22 @@ footer.ctl input[type=range]{flex:1;accent-color:var(--acc)}
         <div><span>Gaussians</span><b id="s-n">–</b></div>
         <div><span>Track + map</span><b id="s-ms">–</b></div>
       </div>
+      <div class="stats" id="stats2" hidden>
+        <div><span>SSIM</span><b id="s-ssim">–</b></div>
+        <div><span>LPIPS ↓</span><b id="s-lpips">–</b></div>
+        <div><span>Depth RMSE</span><b id="s-depth">–</b></div>
+        <div><span>CVQ (latest)</span><b id="s-cvq">–</b></div>
+      </div>
       <div style="padding:8px 10px" id="s-kind"></div>
     </div>
     <div class="card">
+      <div class="tabs" id="mtabs" role="tablist" aria-label="Metric"></div>
       <div id="chartwrap"><canvas id="chart"></canvas></div>
-      <div class="note">PSNR of the map at that moment, rendered from the frame's camera pose (estimated by the tracker, or ground truth for Replica). Orange dots are held-out frames (never mapped), so they measure novel-view quality; the other frames were mapped, so they are training views. Grey area: Gaussian count. Click or drag to seek.</div>
+      <div class="note" id="mnote"></div>
+    </div>
+    <div class="card" id="mcard" hidden>
+      <table id="mtable"></table>
+      <div class="note" id="mtnote"></div>
     </div>
   </div>
 </main>
@@ -259,6 +277,13 @@ function showFrame(i) {
   $("#s-n").textContent = B ? `${r.n.toLocaleString()} / ${rb.n.toLocaleString()}` : r.n.toLocaleString();
   const msf = x => (x.track_ms + x.map_ms) ? `${(x.track_ms + x.map_ms).toFixed(0)}` : "–";
   $("#s-ms").textContent = i ? (B ? `${msf(r)} / ${msf(rb)} ms` : `${msf(r)} ms`) : "init";
+  const f3 = (x, d = 3) => x == null ? "–" : x.toFixed(d), two = (k, d) => B ? `${f3(r[k], d)} / ${f3(rb[k], d)}` : f3(r[k], d);
+  if (!$("#stats2").hidden) {
+    $("#s-ssim").textContent = two("ssim", 3); $("#s-lpips").textContent = two("lpips", 3); $("#s-depth").textContent = two("depth_rmse", 2) + " m";
+    const cv = (rr, tj) => { let c = null; for (const p of tj.cvq || []) if (p.frame <= i && p.cvq != null) c = p; return c; };
+    const ca = cv(r, traj), cb = B ? cv(rb, B.traj) : null;
+    $("#s-cvq").textContent = B ? `${ca ? ca.cvq.toFixed(1) : "–"} / ${cb ? cb.cvq.toFixed(1) : "–"} dB` : (ca ? ca.cvq.toFixed(1) + " dB" : "–");
+  }
   $("#s-kind").innerHTML = i === 0 ? '<span class="badge map">initialisation from the first frame</span>'
     : r.held ? `<span class="badge held">held-out · ${meta.poses === "gt" ? "pose given" : "tracked"}, not mapped</span> novel view of the current map`
              : '<span class="badge map">mapped frame</span> tracked then used to update the map';
@@ -270,31 +295,59 @@ function showFrame(i) {
 /* ---------- chart ---------- */
 const chart = $("#chart"), cx2 = chart.getContext("2d");
 function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+let MET = "psnr";
+const nice = (v, st) => Math.max(st, Math.ceil(v / st) * st);
+const METS = {
+  psnr: {name: "PSNR", get: r => r.psnr, lo: 10, step: 5, hiMin: 30, area: true,
+         note: "PSNR of the map at that moment, rendered from the frame's camera pose (tracker estimate, or ground truth for Replica). Orange dots are held-out frames (never mapped), so they measure novel-view quality; the other frames were mapped, so they are training views. Grey area: Gaussian count."},
+  ssim: {name: "SSIM", get: r => r.ssim, lo: 0, hi: 1, step: .2, dec: 1, note: "SSIM (higher is better) of the same render against the camera frame, full resolution. It penalises blur more than PSNR does."},
+  lpips: {name: "LPIPS ↓", get: r => r.lpips, lo: 0, hi: 1, step: .2, dec: 1, note: "LPIPS with the AlexNet backbone (lower is better), full resolution: a learned perceptual distance, sensitive to blur and missing texture. The ELiGSiR paper does not say which backbone it uses."},
+  depth_rmse: {name: "Depth RMSE ↓", get: r => r.depth_rmse, lo: 0, step: .5, hiMin: 1, dec: 1, note: "RMSE in metres between the rendered depth and the sensor depth over valid sensor pixels; uncovered pixels count as depth 0."},
+  cvq: {name: "CVQ", cv: c => c.cvq, lo: 10, step: 5, hiMin: 30, note: "Causal Visible Quality (ELiGSiR's definition, re-implemented): mean PSNR over 0.5 m world cells that were seen by at least 2 mapped frames and hold at least 300 reference samples from at least 2 held-out views. At each checkpoint all held-out frames released so far are re-rendered with the current map from their ground-truth pose, so it also shows forgetting."},
+  cuc: {name: "CUC@20", cv: c => c.cuc == null ? null : 100 * c.cuc, lo: 0, hi: 100, step: 20, note: "Causal Usable Coverage: percentage of the evaluable cells whose PSNR is at least 20 dB (same cells and checkpoints as CVQ)."},
+};
+const avail = (m, r) => m === "psnr" || (m === "cvq" || m === "cuc" ? (r.traj.cvq || []).length > 0 : r.fr.length && r.fr[0][m] !== undefined);
+const runsAB = () => [{fr, traj, col: "--acc", dots: "--warn"}, ...(B ? [{fr: B.fr, traj: B.traj, col: "--b", dots: "--b", dash: true}] : [])];
+function buildTabs() {
+  const ok = Object.keys(METS).filter(m => runsAB().every(r => avail(m, r)));
+  if (!ok.includes(MET)) MET = "psnr";
+  $("#mtabs").innerHTML = ok.map(m => `<button role="tab" aria-pressed="${m === MET}" data-m="${m}">${METS[m].name}</button>`).join("");
+  $("#mtabs").querySelectorAll("button").forEach(b => b.onclick = () => { MET = b.dataset.m; buildTabs(); drawChart(); });
+  $("#mnote").textContent = METS[MET].note + " Click or drag to seek.";
+  $("#stats2").hidden = !runsAB().every(r => avail("ssim", r));
+}
 function drawChart() {
   if (!fr.length) return;
-  const series = [{fr, col: "--acc", dots: "--warn"}, ...(B ? [{fr: B.fr, col: "--b", dots: "--b", dash: true}] : [])];
+  const M = METS[MET], series = runsAB();
   const dpr = devicePixelRatio || 1, w = chart.clientWidth, h = chart.clientHeight;
   if (chart.width !== w * dpr) { chart.width = w * dpr; chart.height = h * dpr; }
   const g = cx2; g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
-  const L = 34, R = 6, T = 6, Bm = 18, n = N();
-  const lo = 10, hi = Math.max(30, Math.ceil(Math.max(...series.flatMap(x => x.fr.map(r => r.psnr))) / 5) * 5);
-  const X = i => L + (w - L - R) * i / (n - 1), Y = v => T + (h - T - Bm) * (1 - (v - lo) / (hi - lo));
-  const nmax = Math.max(...series.flatMap(x => x.fr.map(r => r.n)));
-  g.fillStyle = css("--line"); g.globalAlpha = .55; g.beginPath(); g.moveTo(X(0), h - Bm);
-  fr.slice(0, n).forEach((r, i) => g.lineTo(X(i), h - Bm - (h - T - Bm) * 0.45 * r.n / nmax)); g.lineTo(X(n - 1), h - Bm); g.fill(); g.globalAlpha = 1;
+  const L = 36, R = 6, T = 6, Bm = 18, n = N();
+  const pts = sr => M.cv ? (sr.traj.cvq || []).map(c => [c.frame, M.cv(c), false]).filter(p => p[1] != null && p[0] < n)
+                         : sr.fr.slice(0, n).map((r, i) => [i, M.get(r), r.held]).filter(p => p[1] != null);
+  const all = series.flatMap(sr => pts(sr).map(p => p[1]));
+  const lo = M.lo, hi = M.hi ?? Math.max(M.hiMin ?? 0, nice(Math.max(...all, lo + M.step), M.step));
+  const X = i => L + (w - L - R) * i / (n - 1), Y = v => T + (h - T - Bm) * (1 - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo));
+  if (M.area) {
+    const nmax = Math.max(...series.flatMap(x => x.fr.map(r => r.n)));
+    g.fillStyle = css("--line"); g.globalAlpha = .55; g.beginPath(); g.moveTo(X(0), h - Bm);
+    fr.slice(0, n).forEach((r, i) => g.lineTo(X(i), h - Bm - (h - T - Bm) * 0.45 * r.n / nmax)); g.lineTo(X(n - 1), h - Bm); g.fill(); g.globalAlpha = 1;
+  }
   g.strokeStyle = css("--line"); g.fillStyle = css("--mut"); g.font = "11px system-ui"; g.lineWidth = 1;
-  for (let v = lo; v <= hi; v += 5) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(w - R, Y(v)); g.stroke(); g.fillText(v, 6, Y(v) + 4); }
+  for (let v = lo; v <= hi + 1e-9; v += M.step) { g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(w - R, Y(v)); g.stroke(); g.fillText(v.toFixed(M.dec ?? 0), 4, Y(v) + 4); }
   for (let i = 0; i < n; i += 100) g.fillText(i, X(i) - 6, h - 4);
   for (const sr of series) {
+    const P = pts(sr);
     g.strokeStyle = css(sr.col); g.lineWidth = 1.4; g.setLineDash(sr.dash ? [4, 2] : []); g.beginPath();
-    sr.fr.slice(0, n).forEach((r, i) => { const x = X(i), y = Y(Math.max(lo, r.psnr)); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); g.setLineDash([]);
-    g.fillStyle = css(sr.dots); sr.fr.slice(0, n).forEach((r, i) => { if (r.held) { g.beginPath(); g.arc(X(i), Y(Math.max(lo, r.psnr)), 2.2, 0, 7); g.fill(); } });
+    P.forEach(([i, v], k) => { k ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v)); }); g.stroke(); g.setLineDash([]);
+    g.fillStyle = css(M.cv ? sr.col : sr.dots);
+    P.forEach(([i, v, hd]) => { if (hd || M.cv) { g.beginPath(); g.arc(X(i), Y(v), M.cv ? 2.6 : 2.2, 0, 7); g.fill(); } });
   }
   g.strokeStyle = css("--ink"); g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(cur), T); g.lineTo(X(cur), h - Bm); g.stroke();
   chart._X = X;
 }
 function seekFromChart(e) {
-  const r = chart.getBoundingClientRect(), L = 34, R = 6;
+  const r = chart.getBoundingClientRect(), L = 36, R = 6;
   const t = (e.clientX - r.left - L) / (r.width - L - R); seek(Math.round(Math.max(0, Math.min(1, t)) * (N() - 1)));
 }
 let chartDrag = false;
@@ -361,14 +414,32 @@ async function loadRun(name, cmpName) {
   $("#legend").innerHTML = meta.poses === "gt" ? `<span><i style="background:#ffb020"></i>ground-truth camera path</span>`
     : `<span><i style="background:#ffb020"></i>estimated${B ? " A" : ""}</span>` + (B ? `<span><i style="background:#4dd0bf"></i>estimated B</span>` : "") + `<span><i style="background:#8d8f95"></i>ground truth</span>`;
   $("#b-gt").hidden = meta.poses === "gt";
+  buildTabs(); renderTable();
   buildSegments(); resetOrbit(); setMode(meta.poses === "gt" ? "follow" : "orbit");   // rooms: start inside, on the camera path
+}
+function renderTable() {
+  const rows = [["Final-map PSNR (dB) ↑", "final_psnr", 2, 1], ["Final-map SSIM ↑", "final_ssim", 3, 1], ["Final-map LPIPS ↓", "final_lpips", 3, -1], ["Final-map depth RMSE (m) ↓", "final_depth_rmse", 3, -1],
+                ["At-the-time PSNR (dB) ↑", "psnr", 2, 1], ["At-the-time SSIM ↑", "ssim", 3, 1], ["At-the-time LPIPS ↓", "lpips", 3, -1], ["At-the-time depth RMSE (m) ↓", "depth_rmse", 3, -1],
+                ["CVQ-AUC (dB) ↑", "cvq_auc", 2, 1], ["CUC@20 at the end (%) ↑", "cuc20", 1, 1]];
+  const ms = [meta, ...(B ? [B.meta] : [])], get = (m, k) => { const v = m.metrics?.[k]; return v == null ? null : (k === "cuc20" ? 100 * v : v); };
+  const have = rows.filter(([, k]) => ms.every(m => get(m, k) != null));
+  $("#mcard").hidden = have.length < 2;
+  if ($("#mcard").hidden) return;
+  const head = `<tr><th></th>${ms.map((m, i) => `<th>${B ? (i ? "B" : "A") + " · " : ""}${condName(m)}</th>`).join("")}</tr>`;
+  const body = have.map(([name, k, d, dir]) => {
+    const vals = ms.map(m => get(m, k)), best = ms.length > 1 ? (dir > 0 ? Math.max(...vals) : Math.min(...vals)) : null;
+    return `<tr><td>${name}</td>${vals.map(v => `<td class="${v === best ? "best" : ""}">${v.toFixed(d)}</td>`).join("")}</tr>`;
+  }).join("");
+  const ms2 = ["Track + map (ms/frame)", ...ms.map(m => (m.mean_track_ms + m.mean_map_ms).toFixed(0))];
+  $("#mtable").innerHTML = head + body + `<tr><td>${ms2[0]}</td>${ms2.slice(1).map(v => `<td>${v}</td>`).join("")}</tr>`;
+  $("#mtnote").textContent = "Final-map rows: the final map rendered on every held-out frame from its ground-truth pose (the protocol of the ELiGSiR final-map table). At-the-time rows: each held-out frame rendered with the map as it was when the frame arrived (causal). CVQ-AUC and CUC@20 follow the ELiGSiR definitions but are our re-implementation, with our own held-out split (every 5th frame), so they are not directly comparable to the numbers in that paper.";
 }
 $("#b-swap").onclick = () => { mapSide = mapSide === "A" ? "B" : "A"; $("#b-swap").textContent = "Map: " + mapSide; wantedSnap = shownSnap = null; for (const [, r] of snapEnt) r.entity && (r.entity.enabled = false); lastShownFrame = -1; };
 (async () => {
   INDEX = await fetch("data/index.json").then(r => r.json());
   // main selector: one entry per sequence (the joint-replay run when there is one); the other mapper goes to "compare with"
   const sel = $("#run"), seen = new Set();
-  [...INDEX].sort((a, b) => (b.cond === "k3_jr3b") - (a.cond === "k3_jr3b")).forEach(r => { if (!seen.has(r.scene)) { seen.add(r.scene); sel.add(new Option(r.scene.startsWith("replica_") ? "Replica " + r.scene.slice(8) + " (GT poses)" : r.scene.replace(/^fr(\d)_/, "TUM fr$1/"), r.name)); } });
+  [...INDEX].sort((a, b) => (b.cond === "k3_jr3b") - (a.cond === "k3_jr3b")).forEach(r => { if (!seen.has(r.scene)) { seen.add(r.scene); sel.add(new Option(r.scene.startsWith("replica_") ? "Replica " + r.scene.slice(8) + " (GT poses)" : r.scene.startsWith("tum_") ? "TUM " + r.scene.slice(4).replace(/^fr(\d)_/, "fr$1/") + " (GT poses)" : r.scene.replace(/^fr(\d)_/, "TUM fr$1/"), r.name)); } });
   [...sel.options].sort((a, b) => (a.text.startsWith("Replica") - b.text.startsWith("Replica")) || a.text.localeCompare(b.text, undefined, {numeric: true})).forEach(o => sel.add(o));
   const q = new URLSearchParams(location.search), want = q.get("run");
   if (want && INDEX.some(r => r.name === want)) { if (![...sel.options].some(o => o.value === want)) sel.add(new Option(INDEX.find(r => r.name === want).label, want)); sel.value = want; }

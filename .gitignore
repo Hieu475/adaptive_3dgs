@@ -50,3 +50,8 @@ results/logs/*.DONE
 # Local monitoring dashboard (not part of the paper repo)
 viewer/dashboard/
 viewer/replay/data/
+
+# NICE-SLAM Replica (full sequences), ScanNet
+datasets/Replica_nice/
+datasets/ScanNet/
+datasets/Replica_nice_half/

@@ -18,12 +18,29 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-COND = {"orig": "original mapper", "k3_jr3b": "joint replay (3 replayed views, batched)"}
+COND = {"orig": "original mapper", "k3_jr3b": "joint replay (3 replayed views, batched)",
+        "orig_iv": "original mapper (pruning fix)",
+        "auto_iv": "v3c: calibrated controller + joint replay (same frame time as original)"}
+
+
+def clean(x):
+    """NaN/inf -> None, recursively (Python writes NaN, which JavaScript's JSON.parse rejects)."""
+    if isinstance(x, float):
+        return x if np.isfinite(x) else None
+    if isinstance(x, list):
+        return [clean(v) for v in x]
+    if isinstance(x, dict):
+        return {k: clean(v) for k, v in x.items()}
+    return x
 
 
 def scene_label(scene):
+    if scene.startswith("replicanice_"):
+        return "Replica " + scene[len("replicanice_"):] + " full 2000 frames (GT poses)"
     if scene.startswith("replica_"):
         return "Replica " + scene[len("replica_"):] + " (GT poses)"
+    if scene.startswith("tum_"):   # TUM run with ground-truth poses (no tracker)
+        return "TUM " + scene[4:].replace("_", "/", 1) + " (GT poses)"
     return "TUM " + scene.replace("_", "/", 1)
 
 
@@ -39,8 +56,8 @@ def main():
     name = a.name or a.dump_dir.name
     out = HERE / "data" / name
     (out / "frames").mkdir(parents=True, exist_ok=True)
-    traj = json.loads((a.dump_dir / "trajectory.json").read_text())
-    shutil.copy2(a.dump_dir / "trajectory.json", out / "trajectory.json")
+    traj = clean(json.loads((a.dump_dir / "trajectory.json").read_text()))
+    (out / "trajectory.json").write_text(json.dumps(traj, allow_nan=False))   # NaN is not valid JSON for the page
     for f in (a.dump_dir / "frames").glob("*.jpg"):
         shutil.copy2(f, out / "frames" / f.name)
     snaps = []
@@ -57,10 +74,16 @@ def main():
 
     fr = traj["frames"]
     held = [r["psnr"] for r in fr if r["held"]]
+    def hmean(k):  # mean over the held-out frames (at the time they arrived), ignoring missing values
+        v = [r[k] for r in fr if r["held"] and r.get(k) is not None]
+        return float(np.mean(v)) if v else None
+    metrics = {"psnr": hmean("psnr"), "ssim": hmean("ssim"), "lpips": hmean("lpips"), "depth_rmse": hmean("depth_rmse"),
+               "cvq_auc": traj.get("cvq_auc"), "cuc20": traj.get("cuc20_last"),
+               **{"final_" + k: v for k, v in (traj.get("final_map") or {}).items() if k != "n"}}
     est = np.array([r["c2w"] for r in fr]).reshape(-1, 4, 4)[:, :3, 3]
     gt = np.array([r["gt_c2w"] for r in fr]).reshape(-1, 4, 4)[:, :3, 3]
     ate = float(np.sqrt(np.mean(np.sum((est - gt) ** 2, axis=1))))  # unaligned; the paper reports Umeyama-aligned ATE
-    meta = {"name": name, "label": a.label or f"{scene_label(traj['scene'])} · {COND.get(traj['cond'], traj['cond'])}", "poses": traj.get("poses", "tracked"), "fps": traj.get("fps", 30), "scene": traj["scene"], "cond": traj["cond"],
+    meta = {"name": name, "label": a.label or f"{scene_label(traj['scene'])} · {COND.get(traj['cond'], traj['cond'])}", "metrics": metrics, "poses": traj.get("poses", "tracked"), "fps": traj.get("fps", 30), "scene": traj["scene"], "cond": traj["cond"],
             "n_frames": len(fr), "snapshots": snaps, "heldout_mean_psnr": float(np.mean(held)) if held else None,
             "final_gaussians": fr[-1]["n"], "mean_track_ms": float(np.mean([r["track_ms"] for r in fr[1:]])),
             "mean_map_ms": float(np.mean([r["map_ms"] for r in fr[1:]])), "raw_rmse_m": ate}

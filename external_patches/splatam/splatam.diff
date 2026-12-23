@@ -1,0 +1,13 @@
+diff --git a/datasets/gradslam_datasets/tum.py b/datasets/gradslam_datasets/tum.py
+index 044b134..7bfa846 100644
+--- a/datasets/gradslam_datasets/tum.py
++++ b/datasets/gradslam_datasets/tum.py
+@@ -44,7 +44,7 @@ class TUMDataset(GradSLAMDataset):
+     def parse_list(self, filepath, skiprows=0):
+         """ read list data """
+         data = np.loadtxt(filepath, delimiter=' ',
+-                          dtype=np.unicode_, skiprows=skiprows)
++                          dtype=np.str_, skiprows=skiprows)
+         return data
+ 
+     def associate_frames(self, tstamp_image, tstamp_depth, tstamp_pose, max_dt=0.08):

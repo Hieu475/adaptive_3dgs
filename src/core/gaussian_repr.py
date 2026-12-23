@@ -242,11 +242,17 @@ class GaussianModel(nn.Module):
         # Σ = R @ S @ S^T @ R^T
         return covariance_from_rotation_scale(R, s)
     
+    def build_covariance_subset(self, idx: torch.Tensor) -> torch.Tensor:
+        """Covariances (M, 3, 3) of the Gaussians `idx` only (same formula as build_covariance)."""
+        R = quaternion_to_rotation_matrix(self._rotation[idx])
+        return covariance_from_rotation_scale(R, torch.exp(self._scaling[idx]))
+
     def get_optimization_subset(
         self,
         optimize_mask: torch.Tensor,
         extrinsics: Optional[torch.Tensor] = None,
         directions: Optional[torch.Tensor] = None,
+        build_cov: bool = True,
     ) -> Dict[str, torch.Tensor]:
         """Extract optimization subset containing only active Gaussians (M <= N).
         
@@ -297,9 +303,13 @@ class GaussianModel(nn.Module):
             features_rest = self._features_rest[active_idx] if self._features_rest.numel() > 0 else torch.empty(0, device=self.device)
             normals = self._normals[active_idx] if self._normals.numel() > 0 else torch.empty(0, 3, device=self.device)
         
-        # Build active-only covariance (M, 3, 3)
-        R_act = quaternion_to_rotation_matrix(rotation / (rotation.norm(dim=-1, keepdim=True) + 1e-8))
-        cov3D = covariance_from_rotation_scale(R_act, torch.exp(scaling))
+        # Build active-only covariance (M, 3, 3); skipped when the renderer builds it from quats/scales
+        scales_act = torch.exp(scaling)
+        if build_cov:
+            R_act = quaternion_to_rotation_matrix(rotation / (rotation.norm(dim=-1, keepdim=True) + 1e-8))
+            cov3D = covariance_from_rotation_scale(R_act, scales_act)
+        else:
+            cov3D = None
         
         if directions is None and extrinsics is not None and self.sh_degree > 0:
             from src.core.rasterizer import _view_directions
@@ -311,6 +321,8 @@ class GaussianModel(nn.Module):
         return {
             'indices': active_idx,
             'dense': dense,
+            'quats': rotation,
+            'scales': scales_act,
             'xyz': xyz,
             'scaling': scaling,
             'rotation': rotation,

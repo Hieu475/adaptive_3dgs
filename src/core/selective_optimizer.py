@@ -59,6 +59,7 @@ class SelectiveAdam:
         self.cons_decay = 1.0  # per-frame decay of accumulated importance
         self.lr_scale = 1.0  # multiplies every group's lr (set per micro-step by the caller)
         self.fused = fused  # torch.compile the elementwise update (fewer kernel launches)
+        self.masked = False  # set by the pipeline (training.adam_masked): masked dense update instead of gather/scatter
         self.param_groups = param_groups
         self.betas = betas
         self.eps = eps
@@ -101,7 +102,10 @@ class SelectiveAdam:
             active_idx: (M,) 1D tensor of active Gaussian indices.
         """
         beta1, beta2 = self.betas
-        
+        act_mask = None
+        if self.masked and active_idx is not None and not dense:
+            act_mask = {}   # per-length boolean masks, built once per step
+
         for group in self.param_groups:
             lr = group.get('lr', 1e-3) * self.lr_scale
             
@@ -136,6 +140,23 @@ class SelectiveAdam:
                     p.data.sub_(lr * upd)
                     continue
                 
+                if act_mask is not None:
+                    # masked dense update: same result as the gather/scatter path below (inactive rows keep m, v, step
+                    # and their value) without the index kernels; cheaper when most rows are active
+                    if N not in act_mask:
+                        mk = torch.zeros(N, dtype=torch.bool, device=p.device)
+                        mk[active_idx[active_idx < N]] = True
+                        act_mask[N] = mk
+                    mk = act_mask[N]
+                    mb = mk.view(-1, *([1] * (p.ndim - 1)))
+                    steps = state['step'] + mk.to(state['step'].dtype)
+                    m_new, v_new, delta = _adam_slice(p.grad, state['exp_avg'], state['exp_avg_sq'], steps.clamp(min=1), float(lr), beta1, beta2, self.eps)
+                    state['exp_avg'] = torch.where(mb, m_new, state['exp_avg'])
+                    state['exp_avg_sq'] = torch.where(mb, v_new, state['exp_avg_sq'])
+                    state['step'] = steps
+                    p.data.sub_(torch.where(mb, delta, torch.zeros_like(delta)))
+                    continue
+
                 # Resolve active indices
                 if active_idx is not None:
                     indices = active_idx[active_idx < N]

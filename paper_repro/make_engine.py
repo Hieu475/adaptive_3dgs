@@ -424,6 +424,94 @@ def main():
         setm("engFullJrMs", float(np.mean([fl[x]["k3_jr3b"]["track_ms"] + fl[x]["k3_jr3b"]["map_ms"] for x in fs])), "{:.0f}")
         setm("engFullNMax", float(max(fl[x][c]["N_final"] for x in fs for c in fl[x])) / 1000, "{:.0f}")
 
+    # ---- v2 steps regime (Adam (0.5, 0.999), lr x3; default since 2026-11-12) at 640x480, results/controllers/retention_640_v2
+    #      and the optimizer grid behind it (results/controllers/beta_replay_dev, development scenes only)
+    V2 = R / "controllers" / "retention_640_v2"
+    V1 = R / "controllers" / "retention_640"
+
+    def runs(base, part, cond):
+        out = {}
+        for f in (base / part).glob(f"**/{cond}_seed*.json"):
+            j = json.loads(f.read_text()); out[(j["scene"], j["seed"])] = j
+        return out
+
+    if V2.exists():
+        for part, P in (("test", "Test"), ("fresh", "Fresh")):
+            orig = runs(V2, part, "orig")
+            setm(f"engVTwo{P}OrigFinal", float(np.mean([j["heldout_final"] for j in orig.values()])), "{:.1f}")
+            setm(f"engVTwo{P}OrigMs", float(np.mean([j["mean_frame_ms"] for j in orig.values()])), "{:.0f}")
+            for cond, alias in (("k2_jr2b", "KTwoJrTwoB"), ("k3_jr3b", "KThreeJrThreeB"), ("auto_r1.0", "Auto")):
+                rr = runs(V2, part, cond)
+                if not rr:
+                    continue
+                scs = sorted({k[0] for k in rr})
+                gain = [float(np.mean([rr[k]["heldout_final"] - orig[k]["heldout_final"] for k in rr if k[0] == sc])) for sc in scs]
+                setm(f"engVTwo{P}{alias}Final", float(np.mean([j["heldout_final"] for j in rr.values()])), "{:.1f}")
+                setm(f"engVTwo{P}{alias}Gain", float(np.mean(gain)))
+                setm(f"engVTwo{P}{alias}Worst", float(min(gain)))
+                setm(f"engVTwo{P}{alias}Pos", int(sum(g > 0 for g in gain)), "{}")
+                setm(f"engVTwo{P}N", len(scs), "{}")
+                setm(f"engVTwo{P}{alias}Ms", float(np.mean([j["mean_frame_ms"] for j in rr.values()])), "{:.0f}")
+                if cond == "auto_r1.0":
+                    err = [100 * (j["mean_frame_ms"] - j["T_ms"]) / j["T_ms"] for j in rr.values()]
+                    setm(f"engVTwo{P}AutoTimeErrMean", float(np.mean(err)), "{:.1f}")
+                    setm(f"engVTwo{P}AutoTimeErrMax", float(max(abs(e) for e in err)), "{:.1f}")
+                    k22 = runs(V2, part, "k2_jr2b")
+                    d = [float(np.mean([rr[k]["heldout_final"] - k22[k]["heldout_final"] for k in rr if k[0] == sc])) for sc in scs]
+                    setm(f"engVTwo{P}AutoMinusKTwoJrTwoB", float(np.mean(d)))
+                    setm(f"engVTwo{P}AutoMinusKTwoJrTwoBPos", int(sum(x > 0 for x in d)), "{}")
+                if cond == "k2_jr2b":
+                    v1 = runs(V1, part, cond)
+                    d = [float(np.mean([rr[k]["heldout_final"] - v1[k]["heldout_final"] for k in rr if k[0] == sc and k in v1])) for sc in scs]
+                    setm(f"engVTwo{P}KTwoJrTwoBMinusVOne", float(np.mean(d)))
+                    setm(f"engVTwo{P}KTwoJrTwoBMinusVOnePos", int(sum(x > 0 for x in d)), "{}")
+
+    HV2 = R / "baselines" / "monogs_hybrid_v2"   # MonoGS tracker + our mapper, v2 optimizer, same protocol as tab:hybrid
+    if HV2.exists():
+        HSC = ["fr1_desk", "fr2_xyz", "fr1_xyz", "fr1_rpy", "fr2_desk", "fr3_sitting_static"]
+        mbr = json.loads((R / "baselines/monogs_hybrid/monogs_baseline_runs.json").read_text())
+        p2, a2, t2, gap = [], [], [], []
+        for sc in HSC:
+            rs = [json.loads(f.read_text()) for f in HV2.glob(f"{sc}_k3_jr3b_seed*.json")]
+            p2.append(float(np.mean([r["heldout_final_psnr"] for r in rs]))); a2.append(100 * float(np.mean([r["ate_every5_m"] for r in rs])))
+            t2.append(float(np.mean([r["track_ms"] + r["map_ms"] for r in rs])))
+            gap.append(p2[-1] - float(np.mean([r["psnr"] for r in mbr[sc]])))
+        setm("engHybVTwoPsnr", float(np.mean(p2)))
+        setm("engHybVTwoAte", float(np.mean(a2)))
+        setm("engHybVTwoMs", float(np.mean(t2)), "{:.0f}")
+        setm("engHybVTwoGap", float(np.mean(gap)), "{:.1f}")
+        setm("engHybVTwoMedianGap", float(np.median(gap)), "{:.1f}")
+        setm("engHybVTwoBetter", int(sum(g > 0.5 for g in gap)), "{}")
+        setm("engHybVTwoWorse", int(sum(g < -0.5 for g in gap)), "{}")
+
+    BG = R / "controllers" / "beta_replay_dev"
+    if (BG / "summary_lr_sweep.json").exists():
+        sm = json.loads((BG / "summary_lr_sweep.json").read_text())
+        DEV = ["tum_fr1_desk", "tum_fr3_structure_texture_near", "replica_room1", "replica_office2"]
+
+        def grid_runs(cell, b, lr):
+            cond = "k10" if cell == "k10_jr2b" else cell
+            tag = ("_jr2b" if cell == "k10_jr2b" else "") + "_b" + b.replace(",", "_") + ("" if lr == 1.0 else f"_lr{lr:g}")
+            out = {}
+            for sc in DEV:
+                for sd in (43, 44):
+                    f = BG / sc / f"{cond}{tag}_seed{sd}.json"
+                    if f.exists():
+                        out[(sc, sd)] = json.loads(f.read_text())["heldout_final"]
+            return out
+
+        for cell, alias in (("k2", "KTwo"), ("k2_jr2b", "KTwoJr"), ("k10", "KTen"), ("k10_jr2b", "KTenJr")):
+            base = grid_runs(cell, "0.5,0.8", sm[f"{cell}|0.5,0.8"]["best_lr_mult"])
+            for b, balias in (("0.5,0.999", "Long"), ("0.9,0.999", "Default"), ("0.9,0.8", "Bad")):
+                rr = grid_runs(cell, b, sm[f"{cell}|{b}"]["best_lr_mult"])
+                d = [rr[k] - base[k] for k in rr if k in base]
+                setm(f"engGrid{alias}{balias}Delta", float(np.mean(d)))
+                setm(f"engGrid{alias}{balias}Wins", int(sum(x > 0 for x in d)), "{}")
+                setm(f"engGridPairs", len(d), "{}")
+        bad_losses = sum(int(MACROS[f"engGrid{a}BadWins"]) for a in ("KTwo", "KTwoJr", "KTen", "KTenJr"))
+        setm("engGridBadWinsTotal", bad_losses, "{}")
+        setm("engGridPairsTotal", 4 * int(MACROS["engGridPairs"]), "{}")
+
     # ---- Pareto figure
     import matplotlib
     matplotlib.use("Agg")
